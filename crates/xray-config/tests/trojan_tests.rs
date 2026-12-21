@@ -70,7 +70,14 @@ fn plaintext_policy_applies_after_both_settings_forms_are_normalized() {
                 .as_object_mut()
                 .unwrap()
                 .remove("streamSettings");
-            assert!(parse_xray_json(&value.to_string()).is_err());
+            // Magic V2Ray's fork accepts plaintext Trojan outbounds; the
+            // parser accepts them with a warning rather than failing closed.
+            let parsed = parse_xray_json(&value.to_string())
+                .expect("plaintext Trojan should be accepted as in the fork");
+            assert!(parsed.diagnostics.iter().any(|diagnostic| {
+                diagnostic.severity == xray_config::DiagnosticSeverity::Warning
+                    && diagnostic.path.as_deref() == Some("$.outbounds[0].streamSettings.security")
+            }));
         }
         let settings = if legacy {
             json!({"servers":[server()]})

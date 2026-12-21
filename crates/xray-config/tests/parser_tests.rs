@@ -3122,6 +3122,9 @@ fn parses_tcp_dns_string_shorthand_as_default_policy() {
             expected_ips: DnsIpFilter::default(),
             unexpected_ips: DnsIpFilter::default(),
             tag: String::new(),
+            id: String::new(),
+            purposes: Default::default(),
+            has_domains: false,
             timeout_ms: 0,
             skip_fallback: false,
             query_strategy: DnsQueryStrategy::UseIp,
@@ -3590,6 +3593,9 @@ fn parses_xray_dns_server_objects_and_fallback_policy() {
             expected_ips: DnsIpFilter::default(),
             unexpected_ips: DnsIpFilter::default(),
             tag: String::new(),
+            id: second.id.clone(),
+            purposes: second.purposes,
+            has_domains: second.has_domains,
             timeout_ms: 0,
             skip_fallback: false,
             query_strategy: DnsQueryStrategy::UseIp,
@@ -3971,13 +3977,29 @@ fn parses_bounded_global_dns_cache_policy() {
 }
 
 #[test]
+fn serve_stale_without_a_ttl_uses_the_forks_default_window() {
+    // Magic V2Ray's helper emits `serveStale: true` without
+    // `serveExpiredTTL` when the TTL field is blank; the fork accepts it.
+    for fields in [
+        r#""serveStale": true"#,
+        r#""serveStale": true, "serveExpiredTTL": 0"#,
+    ] {
+        let raw = format!(
+            r#"{{
+                "dns": {{ {fields} }},
+                "inbounds": [],
+                "outbounds": [{{ "tag": "direct", "protocol": "freedom" }}]
+            }}"#
+        );
+        let parsed = parse_xray_json(&raw).expect("serveStale without TTL should parse");
+        assert!(parsed.config.dns.serve_stale);
+        assert_eq!(parsed.config.dns.serve_expired_ttl, 0);
+    }
+}
+
+#[test]
 fn rejects_unbounded_or_contradictory_global_dns_cache_policy() {
     for (fields, path) in [
-        (r#""serveStale": true"#, "$.dns.serveExpiredTTL"),
-        (
-            r#""serveStale": true, "serveExpiredTTL": 0"#,
-            "$.dns.serveExpiredTTL",
-        ),
         (
             r#""serveStale": true, "serveExpiredTTL": 86401"#,
             "$.dns.serveExpiredTTL",
@@ -7805,7 +7827,9 @@ fn wildcard_listen_produces_warning_diagnostic() {
 }
 
 #[test]
-fn unauthenticated_proxy_listener_requires_explicit_lan_opt_in() {
+fn unauthenticated_proxy_listener_beyond_loopback_warns_and_is_allowed() {
+    // Magic V2Ray's WebUI emits an unauthenticated SOCKS inbound on `::`
+    // when Expose SOCKS is enabled, and the fork binds it as configured.
     for protocol in ["socks", "http"] {
         let raw = format!(
             r#"{{
@@ -7822,12 +7846,13 @@ fn unauthenticated_proxy_listener_requires_explicit_lan_opt_in() {
             }}"#
         );
 
-        let error = parse_xray_json(&raw).unwrap_err();
+        let parsed = parse_xray_json(&raw).expect("fork-compatible listener should parse");
 
-        assert!(error.diagnostics.iter().any(|diagnostic| {
-            diagnostic.severity == DiagnosticSeverity::Error
+        assert!(parsed.config.inbounds[0].allow_unauthenticated_lan);
+        assert!(parsed.diagnostics.iter().any(|diagnostic| {
+            diagnostic.severity == DiagnosticSeverity::Warning
                 && diagnostic.path.as_deref() == Some("$.inbounds[0].listen")
-                && diagnostic.message.contains("allowUnauthenticatedLan=true")
+                && diagnostic.message.contains("without authentication")
         }));
     }
 }

@@ -254,19 +254,18 @@ fn vless_encryption_carries_vision_over_any_carrier() {
 
 #[test]
 fn vless_cleartext_follows_the_parser_policy() {
-    // Plaintext VLESS reaches only private destinations, as in Xray-core.
+    // Magic V2Ray fork: the upstream plaintext guard was removed, so
+    // plaintext VLESS imports for private and public destinations alike.
+    for address in ["edge.example", "192.0.2.20"] {
+        let link = format!("vless://{ID}@{address}:80?type=xhttp&security=none");
+        let imported = import(&link).unwrap_or_else(|error| panic!("{address}: {error}"));
+        assert_eq!(stream(&imported)["security"], "none");
+    }
     let private = import(&format!(
         "vless://{ID}@edge.example:80?type=xhttp&security=none&sni=ignored.example"
     ))
     .unwrap();
     assert_eq!(stream(&private)["security"], "none");
-    assert_eq!(
-        import(&format!(
-            "vless://{ID}@192.0.2.20:80?type=xhttp&security=none"
-        ))
-        .unwrap_err(),
-        ImportError::Configuration
-    );
 }
 
 /// IDs read as Xray-core's `uuid.ParseString` reads them, as in VMess links:

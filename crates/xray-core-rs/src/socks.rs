@@ -704,6 +704,7 @@ pub(crate) async fn handle_socks_connect<const SOCKS_REPLY: bool>(
         user: user.as_ref().map(InboundUser::as_str),
         protocol: protocol.map(crate::sniffing::SniffedProtocol::name),
         attributes: attributes.as_ref(),
+        process: None,
     };
     let selected = match outbound_router
         .select_tcp_session_outbound_with_tag_and_resolver(
@@ -711,7 +712,7 @@ pub(crate) async fn handle_socks_connect<const SOCKS_REPLY: bool>(
             &route_target,
             &dial_target,
             true,
-            dns_resolvers.destination.as_ref(),
+            dns_resolvers.routing.as_ref(),
         )
         .await
     {
@@ -822,8 +823,8 @@ pub(crate) async fn handle_socks_connect<const SOCKS_REPLY: bool>(
             open_tcp_stream_with_resolvers_and_dialer(
                 &outbound,
                 &dial_target,
-                dns_resolvers.destination.as_ref(),
-                dns_resolvers.bootstrap.as_ref(),
+                dns_resolvers.outbound_target.as_ref(),
+                dns_resolvers.outbound_server.as_ref(),
                 transport_dialer.as_ref(),
                 client.as_ref(),
             ),
@@ -1549,6 +1550,7 @@ async fn bridge_socks_udp_flow(
         protocol: sniffed_target
             .protocol
             .map(crate::sniffing::SniffedProtocol::name),
+        process: None,
     };
     let selected = match context
         .outbound_router
@@ -1557,7 +1559,7 @@ async fn bridge_socks_udp_flow(
             &route_target,
             &dial_target,
             true,
-            context.dns_resolvers.destination.as_ref(),
+            context.dns_resolvers.routing.as_ref(),
         )
         .await
     {
@@ -1668,7 +1670,7 @@ async fn bridge_socks_udp_flow(
             outbound
                 .reverse_refused(
                     &dial_target,
-                    context.dns_resolvers.bootstrap.as_ref(),
+                    context.dns_resolvers.outbound_server.as_ref(),
                     context.transport_dialer.as_ref(),
                 )
                 .await,
@@ -2017,8 +2019,10 @@ async fn bridge_socks_udp_freedom_flow(
     connection: ConnectionLease,
     mut connection_close: watch::Receiver<bool>,
 ) {
-    let resolver =
-        DomainStrategyResolver::new(context.dns_resolvers.destination.as_ref(), domain_strategy);
+    let resolver = DomainStrategyResolver::new(
+        context.dns_resolvers.outbound_target.as_ref(),
+        domain_strategy,
+    );
     let rules = freedom.final_rules();
     let resolved = tokio::select! {
         biased;
@@ -2191,7 +2195,7 @@ async fn bridge_socks_udp_vless_flow(
             open_vless_udp_stream_with_resolver_and_dialer(
                 &outbound,
                 &target,
-                context.dns_resolvers.bootstrap.as_ref(),
+                context.dns_resolvers.outbound_server.as_ref(),
                 context.transport_dialer.as_ref(),
             ),
         ) => result,

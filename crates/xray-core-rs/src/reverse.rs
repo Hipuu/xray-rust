@@ -187,7 +187,7 @@ async fn run_tunnel(
         let outbound = context.router.factory().cached_tcp_outbound(context.node)?;
         open_vless_reverse_tunnel(
             &outbound,
-            context.dns.bootstrap.as_ref(),
+            context.dns.outbound_server.as_ref(),
             context.dialer.as_ref(),
         )
         .await

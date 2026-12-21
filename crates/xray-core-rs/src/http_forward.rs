@@ -75,6 +75,7 @@ pub(crate) async fn forward_plain_request(
         user: user.map(InboundUser::as_str),
         protocol: Some(protocol),
         attributes: Some(&attributes),
+        process: None,
     };
     let selected = context
         .router
@@ -83,7 +84,7 @@ pub(crate) async fn forward_plain_request(
             &route_target,
             &dial_target,
             true,
-            context.dns.destination.as_ref(),
+            context.dns.routing.as_ref(),
         )
         .await;
     let source = context.logger.is_enabled().then(|| {
@@ -126,8 +127,8 @@ pub(crate) async fn forward_plain_request(
                     open_tcp_stream_with_resolvers_and_dialer(
                         &outbound,
                         &dial_target,
-                        context.dns.destination.as_ref(),
-                        context.dns.bootstrap.as_ref(),
+                        context.dns.outbound_target.as_ref(),
+                        context.dns.outbound_server.as_ref(),
                         context.dialer.as_ref(),
                         client.as_ref(),
                     ),

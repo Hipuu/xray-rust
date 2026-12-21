@@ -139,6 +139,24 @@ fn the_mapping_is_the_one_dns_fake_ip_spells_out() {
 }
 
 #[test]
+fn fakedns_with_the_helpers_catch_all_domains_is_accepted() {
+    // The fork's WebUI emits `{"address":"fakedns","domains":["regexp:.+"]}`
+    // as the first server, with domain-scoped servers after it.
+    let raw = json!({
+        "dns": {
+            "servers": [
+                {"address": "fakedns", "domains": ["regexp:.+"]},
+                {"address": "192.0.2.53", "domains": ["domain:example.net"]},
+                "tls://192.0.2.54"
+            ]
+        }
+    });
+    let parsed = parse(&raw);
+    let fake_ip = parsed.config.dns.fake_ip.expect("fakedns enables fakeIp");
+    assert!(fake_ip.enabled);
+}
+
+#[test]
 fn a_fakedns_xray_reaches_only_for_some_names_fails() {
     // dns.fakeIp fakes every name. Where Xray-core's plan sends `fakedns`
     // only some names, or none while an earlier server answers, faking all

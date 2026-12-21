@@ -18,7 +18,7 @@ use xray_core_rs::{
     TunRuntimeOptions, TunRuntimeProfile,
 };
 
-const USAGE: &str = "usage: xray-rust run -config <config.json|stdin:>\n       xray-rust config <check|contract|example> (see config --help)";
+const USAGE: &str = "usage: xray-rust run -c <config.json|stdin:> [-format json]\n       xray-rust run -config <config.json|stdin:>\n       xray-rust config <check|contract|example> (see config --help)";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CliArgs {
@@ -58,23 +58,53 @@ where
         return config::parse_args(&args[2..]).map(|command| CliArgs::Config { command });
     }
 
-    match args.as_slice() {
-        [_program, command, flag, config_path]
-            if command == "run" && (flag == "-config" || flag == "--config") =>
-        {
-            Ok(CliArgs::Run {
-                config_path: PathBuf::from(config_path),
-            })
-        }
-        [_program, command, flag] if command == "run" && is_config_flag(flag) => Err(
-            CliError::InvalidArguments(format!("missing config path\n{USAGE}")),
-        ),
-        _ => Err(CliError::InvalidArguments(USAGE.to_owned())),
+    let [_program, command, rest @ ..] = args.as_slice() else {
+        return Err(CliError::InvalidArguments(USAGE.to_owned()));
+    };
+    if command != "run" {
+        return Err(CliError::InvalidArguments(USAGE.to_owned()));
     }
-}
 
-fn is_config_flag(flag: &str) -> bool {
-    flag == "-config" || flag == "--config"
+    let mut config_path: Option<PathBuf> = None;
+    let mut flags = rest.iter();
+    while let Some(flag) = flags.next() {
+        match flag.as_str() {
+            "-c" | "-config" | "--config" if config_path.is_none() => {
+                let path = flags.next().ok_or_else(|| {
+                    CliError::InvalidArguments(format!("missing config path\n{USAGE}"))
+                })?;
+                if path.is_empty() {
+                    return Err(CliError::InvalidArguments(format!(
+                        "missing config path\n{USAGE}"
+                    )));
+                }
+                config_path = Some(PathBuf::from(path));
+            }
+            "-c" | "-config" | "--config" => {
+                return Err(CliError::InvalidArguments(format!(
+                    "duplicate config flag `{flag}`\n{USAGE}"
+                )));
+            }
+            "-format" | "--format" => {
+                let format = flags.next().ok_or_else(|| {
+                    CliError::InvalidArguments(format!("missing format value\n{USAGE}"))
+                })?;
+                if !format.eq_ignore_ascii_case("json") {
+                    return Err(CliError::InvalidArguments(format!(
+                        "unsupported config format `{format}`; only `json` is supported\n{USAGE}"
+                    )));
+                }
+            }
+            other => {
+                return Err(CliError::InvalidArguments(format!(
+                    "unknown run option `{other}`\n{USAGE}"
+                )));
+            }
+        }
+    }
+    let config_path = config_path
+        .ok_or_else(|| CliError::InvalidArguments(format!("missing config path\n{USAGE}")))?;
+    Ok(CliArgs::Run { config_path })
 }
 
 /// Config path that means "read the configuration from standard input" (Xray-core spelling).

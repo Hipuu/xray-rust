@@ -109,9 +109,12 @@ impl Parser<'_> {
         if stream.security == StreamSecurity::None
             && !settings.server.is_xray_plaintext_server_exempt()
         {
-            self.error(
+            // The fork accepts a plaintext Trojan outbound and dials it as
+            // configured; WebUI imports of trojan:// links without
+            // security=tls produce one. Keep a warning rather than rejecting.
+            self.warning(
                 format!("$.outbounds[{index}].streamSettings.security"),
-                "Trojan requires TLS or REALITY for a public server",
+                "Trojan without TLS or REALITY is accepted as Magic V2Ray's fork accepts it; traffic is not encrypted",
             );
         }
         if let StreamTransport::Xhttp(xhttp) = &stream.transport {
@@ -119,11 +122,11 @@ impl Parser<'_> {
                 if download.stream.security == StreamSecurity::None
                     && !download.address.is_xray_plaintext_server_exempt()
                 {
-                    self.error(
+                    self.warning(
                         format!(
                             "$.outbounds[{index}].streamSettings.xhttpSettings.downloadSettings"
                         ),
-                        "Trojan requires a protected public download",
+                        "Trojan without TLS or REALITY is accepted as Magic V2Ray's fork accepts it; traffic is not encrypted",
                     );
                 }
             }

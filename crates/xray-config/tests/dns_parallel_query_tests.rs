@@ -47,7 +47,7 @@ fn servers_without_policy_fields_share_the_default_key() {
     }
     assert_eq!(
         DEFAULT_DNS_POLICY_KEY,
-        "client=none|skip=0|qs=|tag=|domains=[]|expected=[]|expect=[]|unexpected=[]|"
+        "client=none|skip=0|qs=|tag=|purpose=[]|domains=[]|expected=[]|expect=[]|unexpected=[]|"
     );
 }
 
@@ -74,19 +74,19 @@ fn a_servers_key_reads_its_fields_as_written() {
     }]}));
     assert_eq!(
         parsed.servers[0].policy_key(),
-        "client=[2001:db8::1]|skip=1|qs=useipv4|tag=dns-a|domains=domain:a.test,domain:b.test|\
+        "client=[2001:db8::1]|skip=1|qs=useipv4|tag=dns-a|purpose=[]|domains=domain:a.test,domain:b.test|\
          expected=10.0.0.0/8,192.168.0.0/16|expect=172.16.0.0/12|unexpected=[]|"
     );
     // queryStrategy stays as written: use_ipv4 is not useipv4 here. A
     // comma-separated string is split before it is sorted.
     assert_eq!(
         parsed.servers[1].policy_key(),
-        "client=203.0.113.7|skip=0|qs=use_ipv4|tag=|domains=domain:a.test,domain:b.test|\
+        "client=203.0.113.7|skip=0|qs=use_ipv4|tag=|purpose=[]|domains=domain:a.test,domain:b.test|\
          expected=[]|expect=[]|unexpected=[]|"
     );
     // A null entry is an empty string, as Go reads it.
     assert_eq!(
         parsed.servers[2].policy_key(),
-        "client=none|skip=0|qs=|tag=|domains=,domain:x.test|expected=[]|expect=[]|unexpected=[]|"
+        "client=none|skip=0|qs=|tag=|purpose=[]|domains=,domain:x.test|expected=[]|expect=[]|unexpected=[]|"
     );
 }

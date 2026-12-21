@@ -991,6 +991,10 @@ pub(crate) async fn serve_tun_endpoint(
     outbound_router: Arc<OutboundRouter>,
     dns_resolver: Arc<dyn DnsResolver>,
     dns_bootstrap_resolver: Option<Arc<dyn DnsResolver>>,
+    dns_routing_resolver: Arc<dyn DnsResolver>,
+    dns_hijack_resolver: Arc<dyn DnsResolver>,
+    dns_outbound_target_resolver: Arc<dyn DnsResolver>,
+    dns_outbound_server_resolver: Arc<dyn DnsResolver>,
     dns_outbound_runtime: Arc<crate::dns_outbound_runtime::DnsOutboundRuntime>,
     dns_query_transport: Option<Arc<dyn DnsQueryTransport>>,
     transport_dialer: Arc<TransportDialer>,
@@ -1045,6 +1049,10 @@ pub(crate) async fn serve_tun_endpoint(
         outbound_router,
         dns_resolver,
         dns_bootstrap_resolver,
+        dns_routing_resolver,
+        dns_hijack_resolver,
+        dns_outbound_target_resolver,
+        dns_outbound_server_resolver,
         dns_outbound_runtime,
         dns_query_transport,
         dns_tls_connector,
@@ -1631,6 +1639,10 @@ struct TunRuntimeContext {
     outbound_router: Arc<OutboundRouter>,
     dns_resolver: Arc<dyn DnsResolver>,
     dns_bootstrap_resolver: Option<Arc<dyn DnsResolver>>,
+    dns_routing_resolver: Arc<dyn DnsResolver>,
+    dns_hijack_resolver: Arc<dyn DnsResolver>,
+    dns_outbound_target_resolver: Arc<dyn DnsResolver>,
+    dns_outbound_server_resolver: Arc<dyn DnsResolver>,
     dns_outbound_runtime: Arc<crate::dns_outbound_runtime::DnsOutboundRuntime>,
     dns_query_transport: Option<Arc<dyn DnsQueryTransport>>,
     dns_tls_connector: Result<Arc<TlsConnector>, Arc<str>>,
@@ -1762,7 +1774,7 @@ impl TunRuntimeContext {
             .select_dns_outbound_for_route_with_resolver(
                 &self.app_route(client),
                 &target,
-                self.dns_resolver.as_ref(),
+                self.dns_routing_resolver.as_ref(),
             )
             .await
             .map(|outbound| outbound.map(|outbound| (outbound, target)))
@@ -3140,7 +3152,7 @@ async fn open_tcp_bridge_stream(
         }
     }
     let destination_resolver = match outbound.primary() {
-        TcpOutbound::Freedom(_) => context.dns_resolver.as_ref(),
+        TcpOutbound::Freedom(_) => context.dns_outbound_target_resolver.as_ref(),
         TcpOutbound::Trojan(_)
         | TcpOutbound::Socks(_)
         | TcpOutbound::Http(_)
@@ -3149,15 +3161,15 @@ async fn open_tcp_bridge_stream(
         | TcpOutbound::Vless(_)
         | TcpOutbound::Hysteria(_)
         // MASQUE resolves destinations through its tunnel.
-        | TcpOutbound::Masque(_) => context.bootstrap_dns_resolver(),
-        TcpOutbound::Wireguard(_) => context.dns_resolver.as_ref(),
+        | TcpOutbound::Masque(_) => context.dns_outbound_server_resolver.as_ref(),
+        TcpOutbound::Wireguard(_) => context.dns_outbound_target_resolver.as_ref(),
         TcpOutbound::Chained { .. } => unreachable!("primary outbound is never a chain wrapper"),
     };
     open_tcp_stream_with_resolvers_and_dialer(
         outbound,
         target,
         destination_resolver,
-        context.bootstrap_dns_resolver(),
+        context.dns_outbound_server_resolver.as_ref(),
         &context.transport_dialer,
         source.as_ref(),
     )
@@ -3259,7 +3271,7 @@ async fn bridge_tcp_flow(
                 .select_dns_outbound_for_route_with_resolver(
                     &route,
                     client_target,
-                    context.dns_resolver.as_ref(),
+                    context.dns_routing_resolver.as_ref(),
                 ) => result,
         };
         match selected_dns_outbound {
@@ -3569,7 +3581,7 @@ async fn bridge_tcp_flow_inner(
                                     &dial_target,
                                     &dial_target,
                                     true,
-                                    context.dns_resolver.as_ref(),
+                                    context.dns_routing_resolver.as_ref(),
                                 )
                                 .await
                                 .map(|selection| {
@@ -4889,7 +4901,7 @@ async fn bridge_udp_flow(
             &route_target,
             &dial_target,
             true,
-            context.dns_resolver.as_ref(),
+            context.dns_routing_resolver.as_ref(),
         )
         .await
     {
@@ -5269,7 +5281,10 @@ async fn bridge_udp_freedom_flow(
     connection: ConnectionLease,
     mut connection_close: watch::Receiver<bool>,
 ) {
-    let resolver = DomainStrategyResolver::new(context.dns_resolver.as_ref(), domain_strategy);
+    let resolver = DomainStrategyResolver::new(
+        context.dns_outbound_target_resolver.as_ref(),
+        domain_strategy,
+    );
     let rules = freedom.final_rules();
     let resolved = tokio::select! {
         biased;

@@ -1199,6 +1199,12 @@ impl Parser<'_> {
             &socket_options_path,
             "`tcpNoDelay` is ignored, as Xray-core v26.10.31 ignores it: every TCP socket already has TCP_NODELAY set",
         );
+        self.warn_inert_key(
+            socket_options,
+            "fragment",
+            &socket_options_path,
+            "`fragment` in sockopt is ignored, as Magic V2Ray's fork ignores it; fragmentation is configured under streamSettings.finalmask.tcp",
+        );
         let at = |key: &str| format!("{socket_options_path}.{key}");
         // Chaining is parsed on the outbound; dedicated freedom fragment
         // handlers are normalized across outbounds after parsing.

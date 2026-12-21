@@ -46,6 +46,70 @@ fn parses_run_double_dash_config() {
 }
 
 #[test]
+fn parses_run_short_config_and_format_json() {
+    // The helper launches `xray run -c stdin: -format json`.
+    let args = parse_cli_args(["xray-rust", "run", "-c", "stdin:", "-format", "json"]).unwrap();
+    assert_eq!(
+        args,
+        CliArgs::Run {
+            config_path: PathBuf::from("stdin:")
+        }
+    );
+    // Options may appear in either order, and the format value is optional.
+    let args =
+        parse_cli_args(["xray-rust", "run", "-format", "json", "-c", "client.json"]).unwrap();
+    assert_eq!(
+        args,
+        CliArgs::Run {
+            config_path: PathBuf::from("client.json")
+        }
+    );
+    let args = parse_cli_args(["xray-rust", "run", "-c", "client.json"]).unwrap();
+    assert_eq!(
+        args,
+        CliArgs::Run {
+            config_path: PathBuf::from("client.json")
+        }
+    );
+}
+
+#[test]
+fn rejects_unknown_format_and_bad_run_options() {
+    let error =
+        parse_cli_args(["xray-rust", "run", "-c", "client.json", "-format", "yaml"]).unwrap_err();
+    assert!(matches!(
+        error,
+        CliError::InvalidArguments(message)
+            if message.contains("unsupported config format `yaml`")
+    ));
+
+    let error = parse_cli_args(["xray-rust", "run", "-c", "client.json", "-format"]).unwrap_err();
+    assert!(matches!(
+        error,
+        CliError::InvalidArguments(message) if message.contains("missing format value")
+    ));
+
+    let error = parse_cli_args(["xray-rust", "run", "-c"]).unwrap_err();
+    assert!(matches!(
+        error,
+        CliError::InvalidArguments(message) if message.contains("missing config path")
+    ));
+
+    let error =
+        parse_cli_args(["xray-rust", "run", "-c", "a.json", "-config", "b.json"]).unwrap_err();
+    assert!(matches!(
+        error,
+        CliError::InvalidArguments(message) if message.contains("duplicate config flag")
+    ));
+
+    let error = parse_cli_args(["xray-rust", "run", "-c", "client.json", "-bogus"]).unwrap_err();
+    assert!(matches!(
+        error,
+        CliError::InvalidArguments(message) if message.contains("unknown run option `-bogus`")
+    ));
+}
+
+#[test]
 fn rejects_unknown_command() {
     let error = parse_cli_args(["xray-rust", "version"]).unwrap_err();
 

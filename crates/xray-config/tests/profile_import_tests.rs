@@ -401,7 +401,8 @@ fn wireguard_repeated_lists_comments_crlf_and_case_are_supported() {
 }
 #[test]
 fn wireguard_requires_explicit_dns_and_never_inserts_a_public_resolver() {
-    let text = WG.replace("DNS = 192.0.2.53, 2001:db8::53\n", "");
+    let wg = WG.replace("\r\n", "\n");
+    let text = wg.replace("DNS = 192.0.2.53, 2001:db8::53\n", "");
     assert_eq!(
         import_profile(ProfileFormat::Wireguard, &text, None, &[]).unwrap_err(),
         ImportError::Dns

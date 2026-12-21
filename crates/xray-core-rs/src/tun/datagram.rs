@@ -24,8 +24,8 @@ pub(super) async fn bridge(
                 &context.config,
                 &outbound,
                 &target,
-                context.dns_resolver.as_ref(),
-                context.bootstrap_dns_resolver(),
+                context.dns_outbound_target_resolver.as_ref(),
+                context.dns_outbound_server_resolver.as_ref(),
                 &context.transport_dialer,
                 udp_flow_global_id(key),
             )

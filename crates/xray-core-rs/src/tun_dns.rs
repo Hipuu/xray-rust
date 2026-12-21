@@ -976,7 +976,7 @@ pub(super) async fn bridge_udp_query(
             biased;
             () = wait_for_tun_shutdown(&mut shutdown) => return,
             response = resolve_dns_hijack_response(
-                Arc::clone(&context.dns_resolver),
+                Arc::clone(&context.dns_hijack_resolver),
                 packet.payload.clone(),
                 question,
                 max_payload,
@@ -2248,7 +2248,7 @@ pub(super) async fn bridge_raw_dns_tcp_flow(
             first_frame,
             question,
             first_upload_frame_id,
-            Arc::clone(&context.dns_resolver),
+            Arc::clone(&context.dns_hijack_resolver),
             hijack_delivery_target.clone(),
         )
     } else {
@@ -2933,7 +2933,7 @@ async fn drain_raw_dns_client_frames(
                         frame,
                         question,
                         upload_frame_id,
-                        Arc::clone(&context.dns_resolver),
+                        Arc::clone(&context.dns_hijack_resolver),
                         hijack_delivery_target.clone(),
                     )
                 } else {
@@ -4032,8 +4032,8 @@ async fn exchange_udp_candidate(
             let session = crate::outbound::datagram::open(
                 &outbound,
                 target,
-                context.bootstrap_dns_resolver(),
-                context.bootstrap_dns_resolver(),
+                context.dns_outbound_target_resolver.as_ref(),
+                context.dns_outbound_server_resolver.as_ref(),
                 &context.transport_dialer,
                 [0; 8],
             )
@@ -4257,7 +4257,7 @@ async fn exchange_udp_vless(
     let (stream, framing) = open_vless_udp_stream_with_resolver_dialer_and_options(
         outbound,
         target,
-        context.bootstrap_dns_resolver(),
+        context.dns_outbound_server_resolver.as_ref(),
         &context.transport_dialer,
         VlessUdpOpenOptions::default(),
     )
@@ -6466,6 +6466,9 @@ mod tests {
                     expected_ips: xray_config::DnsIpFilter::default(),
                     unexpected_ips: xray_config::DnsIpFilter::default(),
                     tag: "policy-dns".to_owned(),
+                    id: String::new(),
+                    purposes: Default::default(),
+                    has_domains: true,
                     timeout_ms: 0,
                     skip_fallback: true,
                     query_strategy: xray_config::DnsQueryStrategy::UseIpv6,

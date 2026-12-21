@@ -1,6 +1,7 @@
 use std::net::IpAddr;
 use thiserror::Error;
 
+pub mod dns_purpose;
 pub mod domain_host_index;
 pub mod domain_matcher;
 pub mod domain_matcher_set;
@@ -8,6 +9,7 @@ pub mod domain_pattern_set;
 pub mod ip_filter;
 pub mod ip_range_set;
 
+pub use dns_purpose::{DnsLookupPurpose, DnsServerPurposes};
 pub use domain_host_index::{DnsHostTarget, DomainHostIndex};
 pub use domain_matcher::{DomainMatcher, DomainNameMode, DomainRegexError, RegexMatcher};
 pub use domain_matcher_set::{DomainMatcherSet, DomainMatcherSetBuilder, DomainMatcherSetError};

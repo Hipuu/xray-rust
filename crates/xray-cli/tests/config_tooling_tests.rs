@@ -137,8 +137,21 @@ fn file_and_stdin_checks_report_errors_warnings_and_io_failures() {
     let stdin = run(&["config", "check", "--json", "--config", "-"], &raw, &cwd);
     assert_eq!(report(&file, 0), report(&stdin, 0));
     // `stdin:` (Xray-core spelling) is the same as `-`.
-    let stdin_named = run(&["config", "check", "--config", "stdin:", "--json"], &raw, &cwd);
+    let stdin_named = run(
+        &["config", "check", "--config", "stdin:", "--json"],
+        &raw,
+        &cwd,
+    );
     assert_eq!(report(&file, 0), report(&stdin_named, 0));
+    // `-c` is accepted as the short spelling, matching `run -c`.
+    let short = run(
+        &["config", "check", "-c", "client.json", "--json"],
+        "",
+        &cwd,
+    );
+    assert_eq!(report(&file, 0), report(&short, 0));
+    let short_stdin = run(&["config", "check", "-c", "stdin:", "--json"], &raw, &cwd);
+    assert_eq!(report(&file, 0), report(&short_stdin, 0));
     // No profile or credential echo on a successful check.
     assert!(!String::from_utf8_lossy(&file.stdout).contains("socks-in"));
     for name in ["missing.json", "invalid-utf8.json"] {
@@ -209,6 +222,7 @@ fn malformed_options_fail_without_reading_stdin() {
         vec!["config", "check"],
         vec!["config", "check", "--config", "--json"],
         vec!["config", "check", "--config", "-", "--config", "-"],
+        vec!["config", "check", "-c", "-", "--config", "-"],
         vec!["config", "check", "--config", "-", "--json", "--json"],
         vec!["config", "check", "--config", "-", "--geodata-dir"],
         vec!["config", "contract", "--typo"],

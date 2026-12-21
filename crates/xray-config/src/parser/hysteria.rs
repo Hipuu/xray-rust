@@ -71,6 +71,28 @@ impl Parser<'_> {
             );
             return None;
         }
+        let udp_idle_timeout_path = format!("{path}.udpIdleTimeout");
+        let udp_idle_timeout = match settings.get("udpIdleTimeout") {
+            None | Some(Value::Null) => 0,
+            Some(value) => match value.as_i64() {
+                Some(seconds) if seconds == 0 => 0,
+                Some(seconds) if (2..=600).contains(&seconds) => seconds as u32,
+                Some(_) => {
+                    self.error(
+                        udp_idle_timeout_path,
+                        "UdpIdleTimeout must be between 2 and 600",
+                    );
+                    0
+                }
+                None => {
+                    self.error(
+                        udp_idle_timeout_path,
+                        "field `udpIdleTimeout` must be an integer",
+                    );
+                    0
+                }
+            },
+        };
         let (salamander_password, gecko_packet_size) = self
             .parse_hysteria_salamander(stream, index)
             .map_or((None, None), |(password, gecko)| (Some(password), gecko));
@@ -78,6 +100,7 @@ impl Parser<'_> {
             auth: zeroize::Zeroizing::new(auth.into()),
             salamander_password,
             gecko_packet_size,
+            udp_idle_timeout,
         })
     }
 

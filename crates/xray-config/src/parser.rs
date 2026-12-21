@@ -50,19 +50,20 @@ use crate::model::build_domain_matcher_set;
 use crate::{
     geodata::{default_geodata_dirs, GeodataLoader},
     AddressPortStrategy, CoreConfig, CustomSocketOption, Diagnostic, DnsConfig, DnsFakeIpConfig,
-    DnsHostTarget, DnsIpFilter, DnsNameServerConfig, DnsOutboundRule, DnsOutboundRuleAction,
-    DnsOutboundSettings, DnsQTypeRange, DnsQueryStrategy, DnsServerConfig, DnsServerEndpoint,
-    DnsServerTransport, DomainHostIndex, DomainMatcher, DomainNameMode, DomainStrategy,
-    FreedomOutboundSettings, FreedomRedirect, GrpcSettings, HappyEyeballsSettings,
-    HttpUpgradeSettings, InboundConfig, InboundProtocol, InboundSniffingConfig, IpCidr, Network,
-    ObservatoryConfig, OutboundConfig, OutboundProtocol, OutboundProxySettings, OutboundSettings,
-    PolicyConfig, PolicyLevelConfig, PolicySystemConfig, QuicBbrProfile, QuicCongestion,
-    QuicIntervalRange, QuicParamsSettings, QuicUdpHopSettings, RealitySettings, RealityShortId,
-    SniffingDestination, SocketOptions, StreamSecurity, StreamSettings, StreamTransport,
-    TargetAddr, TlsSettings, TproxyMode, WebSocketSettings, XhttpMode, XhttpPaddingMethod,
-    XhttpPaddingPlacement, XhttpPlacement, XhttpRange, XhttpSettings, XhttpUplinkDataPlacement,
-    XhttpXmuxSettings, DEFAULT_OBSERVATORY_PROBE_INTERVAL, DEFAULT_OBSERVATORY_PROBE_URL,
-    MAX_DNS_SERVER_TIMEOUT_MS, MAX_DNS_SERVE_EXPIRED_TTL_SECONDS, OBSERVATORY_PROBE_TIMEOUT,
+    DnsHostTarget, DnsIpFilter, DnsLookupPurpose, DnsNameServerConfig, DnsOutboundRule,
+    DnsOutboundRuleAction, DnsOutboundSettings, DnsQTypeRange, DnsQueryStrategy, DnsServerConfig,
+    DnsServerEndpoint, DnsServerPurposes, DnsServerTransport, DomainHostIndex, DomainMatcher,
+    DomainNameMode, DomainStrategy, FreedomOutboundSettings, FreedomRedirect, GrpcSettings,
+    HappyEyeballsSettings, HttpUpgradeSettings, InboundConfig, InboundProtocol,
+    InboundSniffingConfig, IpCidr, Network, ObservatoryConfig, OutboundConfig, OutboundProtocol,
+    OutboundProxySettings, OutboundSettings, PolicyConfig, PolicyLevelConfig, PolicySystemConfig,
+    QuicBbrProfile, QuicCongestion, QuicIntervalRange, QuicParamsSettings, QuicUdpHopSettings,
+    RealitySettings, RealityShortId, SniffingDestination, SocketOptions, StreamSecurity,
+    StreamSettings, StreamTransport, TargetAddr, TlsSettings, TproxyMode, WebSocketSettings,
+    XhttpMode, XhttpPaddingMethod, XhttpPaddingPlacement, XhttpPlacement, XhttpRange,
+    XhttpSettings, XhttpUplinkDataPlacement, XhttpXmuxSettings, DEFAULT_OBSERVATORY_PROBE_INTERVAL,
+    DEFAULT_OBSERVATORY_PROBE_URL, MAX_DNS_SERVER_TIMEOUT_MS, MAX_DNS_SERVE_EXPIRED_TTL_SECONDS,
+    OBSERVATORY_PROBE_TIMEOUT,
 };
 
 const MAX_ROUTING_RULES: usize = 4_096;
@@ -519,7 +520,22 @@ impl Parser<'_> {
         self.reject_unknown_fields(observatory, path, &surface::OBSERVATORY);
 
         let subject_selectors = self.parse_subject_selectors(observatory, path, "observatory")?;
-        let probe_url = match observatory.get("probeURL") {
+        // Go's encoding/json matches `probeUrl` to the fork's `probeURL` tag
+        // case-insensitively; accept both spellings here.
+        let (probe_key, probe_raw) =
+            match (observatory.get("probeURL"), observatory.get("probeUrl")) {
+                (Some(_), Some(_)) => {
+                    self.error(
+                        format!("{path}.probeUrl"),
+                        "`probeURL` and `probeUrl` name the same field; keep one",
+                    );
+                    return None;
+                }
+                (Some(value), None) => ("probeURL", Some(value)),
+                (None, Some(value)) => ("probeUrl", Some(value)),
+                (None, None) => ("probeURL", None),
+            };
+        let probe_url = match probe_raw {
             None | Some(Value::Null) => DEFAULT_OBSERVATORY_PROBE_URL.to_owned(),
             Some(Value::String(value)) if value.is_empty() => {
                 DEFAULT_OBSERVATORY_PROBE_URL.to_owned()
@@ -527,7 +543,7 @@ impl Parser<'_> {
             Some(Value::String(value)) => value.clone(),
             Some(_) => {
                 self.error(
-                    format!("{path}.probeURL"),
+                    format!("{path}.{probe_key}"),
                     "observatory probeURL must be a string or null",
                 );
                 return None;
@@ -767,7 +783,7 @@ impl Parser<'_> {
             .string_at(inbound, "listen")
             .unwrap_or("127.0.0.1")
             .to_owned();
-        let allow_unauthenticated_lan =
+        let mut allow_unauthenticated_lan =
             self.parse_allow_unauthenticated_lan(inbound, index, &protocol);
         if matches!(
             protocol,
@@ -782,10 +798,16 @@ impl Parser<'_> {
                     );
                 }
             } else {
-                self.error(
+                // Magic V2Ray's WebUI emits an unauthenticated SOCKS inbound
+                // on a non-loopback address when the user enables Expose
+                // SOCKS, and the fork binds it as configured. Warn and allow
+                // it the same way, recording the opt-in so the runtime binds
+                // it too.
+                self.warning(
                     format!("$.inbounds[{index}].listen"),
-                    "unauthenticated SOCKS/HTTP inbounds may only listen on loopback; set settings.allowUnauthenticatedLan=true to explicitly permit LAN exposure",
+                    "unauthenticated SOCKS/HTTP inbound listens beyond loopback; accepted as Magic V2Ray's fork binds it, without authentication",
                 );
+                allow_unauthenticated_lan = true;
             }
         }
         if let InboundProtocol::Socks(crate::SocksInboundSettings {

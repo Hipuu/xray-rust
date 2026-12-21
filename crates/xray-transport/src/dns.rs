@@ -13,7 +13,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UdpSocket;
 use tokio::sync::{watch, Notify};
 use tokio::time;
-use xray_routing::{DnsHostTarget, DnsIpFilter, DomainHostIndex, DomainMatcherSet};
+use xray_routing::{
+    DnsHostTarget, DnsIpFilter, DnsLookupPurpose, DnsServerPurposes, DomainHostIndex,
+    DomainMatcherSet,
+};
 
 use crate::dns_pool::{
     exchange_pooled, DnsConnectionKey, DnsConnectionPool, DnsConnectionRoute, DnsExchangeFailure,
@@ -1478,6 +1481,12 @@ pub struct NameServerPolicy {
     /// Xray-core's policy id: servers with the same id next to each other in
     /// a lookup's plan race as one group under parallel query.
     pub policy_id: u32,
+    /// Fork-only lookup purposes this server is restricted to; empty serves
+    /// every purpose.
+    pub purposes: DnsServerPurposes,
+    /// Whether the server entry itself carried domain rules; a server with
+    /// domains is not dedicated to its purposes for priority selection.
+    pub has_domains: bool,
 }
 
 impl NameServerPolicy {
@@ -1497,6 +1506,8 @@ impl NameServerPolicy {
             timeout: None,
             client_ip: None,
             policy_id: 0,
+            purposes: DnsServerPurposes::NONE,
+            has_domains: false,
         }
     }
 }
@@ -1579,6 +1590,8 @@ impl CompiledNameServerPolicies {
                     timeout,
                     client_ip,
                     policy_id,
+                    purposes,
+                    has_domains,
                 } = policy;
                 matcher_count += domains.matcher_count();
                 pattern_bytes += domains.pattern_bytes();
@@ -1597,6 +1610,8 @@ impl CompiledNameServerPolicies {
                     timeout,
                     client_ip,
                     policy_id,
+                    purposes,
+                    has_domains,
                 }
             })
             .collect();
@@ -1664,13 +1679,48 @@ impl CompiledNameServerPolicies {
         disable_fallback: bool,
         disable_fallback_if_match: bool,
     ) -> Vec<usize> {
+        self.select_indices_for(
+            domain,
+            disable_fallback,
+            disable_fallback_if_match,
+            DnsLookupPurpose::Any,
+        )
+    }
+
+    /// Builds the serial candidate plan for a lookup made for `purpose`, as
+    /// Magic V2Ray's fork orders it: servers dedicated to the purpose (no
+    /// domain rules of their own) come first regardless of `skipFallback`;
+    /// then domain-matched servers that serve the purpose; then the remaining
+    /// fallback servers that serve it; and if nothing was selected, the first
+    /// server that serves the purpose (or the first server at all).
+    pub fn select_indices_for(
+        &self,
+        domain: &str,
+        disable_fallback: bool,
+        disable_fallback_if_match: bool,
+        purpose: DnsLookupPurpose,
+    ) -> Vec<usize> {
         let domain = domain.trim_end_matches('.');
         let mut selected = Vec::with_capacity(self.policies.len());
         let mut selected_policies = SelectedPolicyTracker::new(self.policies.len());
         let mut matched = false;
 
+        if purpose != DnsLookupPurpose::Any {
+            for (index, policy) in self.policies.iter().enumerate() {
+                if !policy.purposes.dedicated_to(purpose) || policy.has_domains {
+                    continue;
+                }
+                selected_policies.insert(index);
+                selected.push(index);
+                matched = true;
+                if policy.final_query {
+                    return selected;
+                }
+            }
+        }
+
         for (index, policy) in self.policies.iter().enumerate() {
-            if !policy.domains.matches(domain) {
+            if !policy.purposes.serves(purpose) || !policy.domains.matches(domain) {
                 continue;
             }
             matched = true;
@@ -1683,7 +1733,10 @@ impl CompiledNameServerPolicies {
 
         if !(disable_fallback || disable_fallback_if_match && matched) {
             for (index, policy) in self.policies.iter().enumerate() {
-                if selected_policies.contains(index) || policy.skip_fallback {
+                if selected_policies.contains(index)
+                    || policy.skip_fallback
+                    || !policy.purposes.serves(purpose)
+                {
                     continue;
                 }
                 selected_policies.insert(index);
@@ -1695,7 +1748,12 @@ impl CompiledNameServerPolicies {
         }
 
         if selected.is_empty() && !self.policies.is_empty() {
-            selected.push(0);
+            let first = self
+                .policies
+                .iter()
+                .position(|policy| policy.purposes.serves(purpose))
+                .unwrap_or(0);
+            selected.push(first);
         }
         selected
     }
@@ -1721,6 +1779,8 @@ struct CompiledNameServerPolicy {
     timeout: Option<Duration>,
     client_ip: Option<IpAddr>,
     policy_id: u32,
+    purposes: DnsServerPurposes,
+    has_domains: bool,
 }
 
 impl CompiledNameServerPolicy {
@@ -1795,6 +1855,8 @@ pub struct ConfiguredDnsResolver {
     disable_fallback: bool,
     disable_fallback_if_match: bool,
     parallel_query: bool,
+    /// Fork-only lookup purpose this resolver selects servers for.
+    purpose: DnsLookupPurpose,
 }
 
 impl ConfiguredDnsResolver {
@@ -1824,7 +1886,16 @@ impl ConfiguredDnsResolver {
             disable_fallback: false,
             disable_fallback_if_match: false,
             parallel_query: false,
+            purpose: DnsLookupPurpose::Any,
         }
+    }
+
+    /// Selects name servers for lookups made for `purpose`, as Magic V2Ray's
+    /// fork does. The default is [`DnsLookupPurpose::Any`], where every server
+    /// serves and the ordering is unchanged.
+    pub fn with_purpose(mut self, purpose: DnsLookupPurpose) -> Self {
+        self.purpose = purpose;
+        self
     }
 
     pub fn with_name_server_policies(mut self, name_servers: Vec<NameServerPolicy>) -> Self {
@@ -2391,10 +2462,11 @@ impl ConfiguredDnsResolver {
             }
 
             let started_at = Instant::now();
-            let server_plan = self.name_servers.select_indices(
+            let server_plan = self.name_servers.select_indices_for(
                 &current_domain,
                 self.disable_fallback,
                 self.disable_fallback_if_match,
+                self.purpose,
             );
             let result = if self.parallel_query {
                 self.query_configured_servers_parallel(
@@ -2465,40 +2537,25 @@ pub fn select_name_server_indices(
     disable_fallback: bool,
     disable_fallback_if_match: bool,
 ) -> Vec<usize> {
-    let domain = domain.trim_end_matches('.');
-    let mut selected = Vec::with_capacity(name_servers.len());
-    let mut selected_policies = SelectedPolicyTracker::new(name_servers.len());
-    let mut matched = false;
+    select_name_server_indices_for_purpose(
+        name_servers,
+        domain,
+        disable_fallback,
+        disable_fallback_if_match,
+        DnsLookupPurpose::Any,
+    )
+}
 
-    for (index, name_server) in name_servers.iter().enumerate() {
-        if !name_server.domains.matches(domain) {
-            continue;
-        }
-        matched = true;
-        selected_policies.insert(index);
-        selected.push(index);
-        if name_server.final_query {
-            return selected;
-        }
-    }
-
-    if !(disable_fallback || disable_fallback_if_match && matched) {
-        for (index, name_server) in name_servers.iter().enumerate() {
-            if selected_policies.contains(index) || name_server.skip_fallback {
-                continue;
-            }
-            selected_policies.insert(index);
-            selected.push(index);
-            if name_server.final_query {
-                break;
-            }
-        }
-    }
-
-    if selected.is_empty() && !name_servers.is_empty() {
-        selected.push(0);
-    }
-    selected
+/// [`select_name_server_indices`] for a lookup made for `purpose`.
+pub fn select_name_server_indices_for_purpose(
+    name_servers: &[NameServerPolicy],
+    domain: &str,
+    disable_fallback: bool,
+    disable_fallback_if_match: bool,
+    purpose: DnsLookupPurpose,
+) -> Vec<usize> {
+    let compiled = CompiledNameServerPolicies::new(name_servers.to_vec());
+    compiled.select_indices_for(domain, disable_fallback, disable_fallback_if_match, purpose)
 }
 
 fn cap_lookup_ttl(lookup: DnsLookup, ttl_cap: Option<Duration>) -> DnsLookup {

@@ -55,8 +55,23 @@ const MANAGED_DNS_WAITERS_PER_OPERATION: usize = 4;
 /// upstream or proxy server needed to open it.
 #[derive(Clone)]
 pub(crate) struct RuntimeDnsResolvers {
+    /// App/destination lookups (the hijack purpose when purpose-scoped
+    /// outbound servers exist, otherwise every server as before).
     pub(crate) destination: Arc<dyn DnsResolver>,
+    /// Bootstrap lookups: `dns.hosts` plus the platform resolver/configured
+    /// host-only fallback, never the routed configured DNS transport.
     pub(crate) bootstrap: Arc<dyn DnsResolver>,
+    /// Lookups made while matching routing rules (`purpose: routing`).
+    pub(crate) routing: Arc<dyn DnsResolver>,
+    /// Lookups answering DNS traffic captured by the DNS outbound/hijack.
+    pub(crate) hijack: Arc<dyn DnsResolver>,
+    /// Resolver for an outbound's dial target (freedom destinations, sockopt
+    /// domain strategy, WireGuard targets): purpose `outbound` servers when
+    /// configured, otherwise the destination resolver as before.
+    pub(crate) outbound_target: Arc<dyn DnsResolver>,
+    /// Resolver for resolving a proxy/DNS upstream server's own address:
+    /// purpose `outbound` servers when configured, otherwise bootstrap.
+    pub(crate) outbound_server: Arc<dyn DnsResolver>,
     pub(crate) outbound: Arc<crate::dns_outbound_runtime::DnsOutboundRuntime>,
     pub(crate) query_transport: Option<Arc<dyn DnsQueryTransport>>,
 }

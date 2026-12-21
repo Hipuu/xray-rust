@@ -22,8 +22,8 @@ pub(super) async fn bridge(
             &context.config,
             &outbound,
             &target,
-            context.dns_resolvers.destination.as_ref(),
-            context.dns_resolvers.bootstrap.as_ref(),
+            context.dns_resolvers.outbound_target.as_ref(),
+            context.dns_resolvers.outbound_server.as_ref(),
             context.transport_dialer.as_ref(),
             context.global_id(&target),
         )

@@ -121,9 +121,19 @@ impl FakeIpMapper {
             })
             .count();
         let available_addresses = allocation_span - reserved_address_count as u64;
-        if config.pool_size == 0 || u64::from(config.pool_size) > available_addresses {
+        if config.pool_size == 0 {
             return None;
         }
+        // The fork allows up to `2^rooms - 1` mapped names (the WebUI emits
+        // 65,535 for a /16); clamp that one-extra capacity to the addresses
+        // actually allocatable here after network/broadcast/reserved exclusions.
+        let max_mappings = if u64::from(config.pool_size) <= available_addresses {
+            config.pool_size
+        } else if address_count > 2 && u64::from(config.pool_size) <= address_count - 1 {
+            u32::try_from(available_addresses).ok()?
+        } else {
+            return None;
+        };
 
         Some(Self {
             query_strategy,
@@ -133,7 +143,7 @@ impl FakeIpMapper {
             address_count,
             first_offset,
             allocation_span,
-            max_mappings: usize::try_from(config.pool_size).ok()?,
+            max_mappings: usize::try_from(max_mappings).ok()?,
             reserved_ipv4: reserved_ipv4.into_boxed_slice(),
             next_offset: start % allocation_span,
             entries: Vec::new(),

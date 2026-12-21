@@ -1580,6 +1580,7 @@
      ]
     }
    },
+   "ours": "ok",
    "xray": "infra/conf: vless without TLS or other encryption is prohibited unless the server address is a private IP or domain"
   },
   {

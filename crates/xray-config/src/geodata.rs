@@ -458,9 +458,12 @@ fn open_file_beneath(root: &Path, requested: &Path) -> io::Result<File> {
 
 #[cfg(not(unix))]
 fn open_file_beneath(root: &Path, requested: &Path) -> io::Result<File> {
+    // Canonicalize the root as well: on Windows `canonicalize` returns a
+    // verbatim (`\\?\`) path, which never starts with an uncanonicalized root.
+    let root = root.canonicalize()?;
     let candidate = root.join(requested);
     let resolved = candidate.canonicalize()?;
-    if !resolved.starts_with(root) {
+    if !resolved.starts_with(&root) {
         return Err(io::Error::new(
             ErrorKind::PermissionDenied,
             "geodata path escapes configured directory",
@@ -1490,7 +1493,7 @@ mod tests {
         io::{self, BufReader, Cursor, Read, Seek, SeekFrom},
         path::PathBuf,
         sync::Arc,
-        time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+        time::{Duration, SystemTime, UNIX_EPOCH},
     };
 
     use prost::Message;
@@ -1636,6 +1639,7 @@ mod tests {
     fn geodata_loader_rejects_fifo_without_blocking() {
         use std::ffi::CString;
         use std::os::unix::ffi::OsStrExt;
+        use std::time::Instant;
 
         let root = unique_temp_dir("fifo");
         let fifo = root.join("geo.dat");

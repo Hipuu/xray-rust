@@ -1,5 +1,8 @@
 use libc::c_int;
 
+// Used by the Unix fd runtime; the fd runtime is not compiled on Windows, so
+// only the tests there read it.
+#[cfg_attr(not(unix), allow(dead_code))]
 const MAX_IP_PACKET_SIZE: usize = 65_535;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

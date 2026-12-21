@@ -15,12 +15,13 @@ use xray_config::{
 use crate::{geodata_dirs_for_config, read_config_source, CliError};
 
 const HELP: &str =
-    "usage: xray-rust config check -config <file|stdin:|-> [--json] [--geodata-dir <dir>]...
+    "usage: xray-rust config check -c <file|stdin:|-> [--json] [--geodata-dir <dir>]...
+       xray-rust config check -config <file|stdin:|-> [--json] [--geodata-dir <dir>]...
        xray-rust config contract
        xray-rust config example <name>
 
 check validates with the linked parser, without starting the core.
-Use -config or --config; stdin: (or -) reads UTF-8 JSON from stdin.
+Use -c, -config, or --config; stdin: (or -) reads UTF-8 JSON from stdin.
 Without --geodata-dir, lookup matches run: config directory, working directory,
 then executable directory. Repeated --geodata-dir values form an exclusive list.
 Exit status: 0 accepted (warnings allowed), 1 rejected, 2 usage or I/O failure.
@@ -60,13 +61,14 @@ pub(super) fn parse_args(args: &[String]) -> Result<ConfigCommand, CliError> {
             let mut flags = rest.iter();
             while let Some(flag) = flags.next() {
                 match flag.as_str() {
-                    "-config" | "--config" if config_path.is_none() => {
+                    "-c" | "-config" | "--config" if config_path.is_none() => {
                         let path = flags
                             .next()
                             .filter(|path| is_path_argument(path))
                             .ok_or_else(invalid)?;
                         config_path = Some(PathBuf::from(path));
                     }
+                    "-c" | "-config" | "--config" => return Err(invalid()),
                     "--json" if !json => json = true,
                     "--geodata-dir" => {
                         let dir = flags

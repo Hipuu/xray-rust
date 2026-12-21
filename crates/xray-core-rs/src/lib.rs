@@ -10,9 +10,10 @@ use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use xray_config::{
-    CoreConfig, DnsHostTarget, DnsIpFilter, DnsQueryStrategy as ConfigDnsQueryStrategy,
-    DnsServerConfig, DnsServerEndpoint, DnsServerTransport as ConfigDnsServerTransport,
-    DomainHostIndex, DomainMatcherSet, InboundProtocol,
+    CoreConfig, DnsHostTarget, DnsIpFilter, DnsLookupPurpose,
+    DnsQueryStrategy as ConfigDnsQueryStrategy, DnsServerConfig, DnsServerEndpoint,
+    DnsServerTransport as ConfigDnsServerTransport, DomainHostIndex, DomainMatcherSet,
+    InboundProtocol,
 };
 use xray_runtime::Shutdown;
 use xray_transport::{
@@ -1334,31 +1335,72 @@ impl Core {
         });
         self.unconfigured_records
             .set(self.configured_record_resolver(query_transport.as_ref()));
-        let destination = if self.managed_dns_resolver {
-            let fallback = self
-                .managed_dns_fallback_resolver
-                .as_ref()
-                .cloned()
-                .expect("managed DNS retains its destination fallback resolver");
-            let resolver = configured_dns_resolver_from_config_with_transport(
-                config.as_ref(),
-                fallback,
-                None,
-                self.dns_rules.clone(),
-                query_transport.clone(),
-                transport_dns_query_strategy(config.dns.query_strategy),
-            );
-            destination_dns_cache_for_config(
-                config.as_ref(),
-                resolver,
-                self.dns_rules.route_probe.as_ref(),
-            )
-        } else {
-            Arc::clone(&self.dns_resolver)
-        };
+        let has_outbound_purpose = config.dns.servers.iter().any(|server| {
+            server
+                .purposes()
+                .contains_purpose(DnsLookupPurpose::Outbound)
+        });
+        let (destination, routing, hijack, outbound_target, outbound_server) =
+            if self.managed_dns_resolver {
+                let fallback = self
+                    .managed_dns_fallback_resolver
+                    .as_ref()
+                    .cloned()
+                    .expect("managed DNS retains its destination fallback resolver");
+                let query_strategy = transport_dns_query_strategy(config.dns.query_strategy);
+                let build = |purpose: DnsLookupPurpose| {
+                    let resolver = configured_dns_resolver_from_config_with_transport_mode(
+                        config.as_ref(),
+                        fallback.clone(),
+                        None,
+                        self.dns_rules.clone(),
+                        query_transport.clone(),
+                        query_strategy,
+                        DnsResolverRole::Destination,
+                        purpose,
+                    );
+                    destination_dns_cache_for_config(
+                        config.as_ref(),
+                        resolver,
+                        self.dns_rules.route_probe.as_ref(),
+                    )
+                };
+                let hijack = build(DnsLookupPurpose::Hijack);
+                let routing = build(DnsLookupPurpose::Routing);
+                // When purpose-scoped outbound servers exist, destination and
+                // app (DNS hijack) lookups must not use them: the hijack
+                // purpose excludes servers dedicated to outbound dialing.
+                let destination = if has_outbound_purpose {
+                    Arc::clone(&hijack)
+                } else {
+                    build(DnsLookupPurpose::Any)
+                };
+                let outbound = build(DnsLookupPurpose::Outbound);
+                let (outbound_target, outbound_server) = if has_outbound_purpose {
+                    (Arc::clone(&outbound), outbound)
+                } else {
+                    (Arc::clone(&destination), Arc::clone(&bootstrap))
+                };
+                (
+                    destination,
+                    routing,
+                    hijack,
+                    outbound_target,
+                    outbound_server,
+                )
+            } else {
+                let destination = Arc::clone(&self.dns_resolver);
+                (
+                    Arc::clone(&destination),
+                    Arc::clone(&destination),
+                    Arc::clone(&destination),
+                    destination,
+                    Arc::clone(&bootstrap),
+                )
+            };
         let outbound = Arc::new(
             dns_outbound_runtime::DnsOutboundRuntime::with_direct_executor_and_fake_ip(
-                Arc::clone(&destination),
+                Arc::clone(&hijack),
                 direct_executor,
                 fake_ip_mapper,
                 Arc::clone(&self.dns_rules.static_hosts),
@@ -1368,6 +1410,10 @@ impl Core {
         dns::RuntimeDnsResolvers {
             destination,
             bootstrap,
+            routing,
+            hijack,
+            outbound_target,
+            outbound_server,
             outbound,
             query_transport,
         }
@@ -1591,6 +1637,10 @@ impl Core {
                 Arc::clone(&outbound_router),
                 Arc::clone(&runtime_dns_resolvers.destination),
                 Some(Arc::clone(&runtime_dns_resolvers.bootstrap)),
+                Arc::clone(&runtime_dns_resolvers.routing),
+                Arc::clone(&runtime_dns_resolvers.hijack),
+                Arc::clone(&runtime_dns_resolvers.outbound_target),
+                Arc::clone(&runtime_dns_resolvers.outbound_server),
                 Arc::clone(&runtime_dns_resolvers.outbound),
                 runtime_dns_resolvers.query_transport.clone(),
                 Arc::clone(&self.transport_dialer),
@@ -1761,9 +1811,14 @@ fn destination_dns_cache_for_config(
     let cached: Arc<dyn DnsResolver> = if config.dns.disable_cache {
         resolver
     } else if config.dns.serve_stale {
+        let serve_expired_ttl = if config.dns.serve_expired_ttl == 0 {
+            xray_config::DEFAULT_DNS_STALE_TTL_SECONDS
+        } else {
+            config.dns.serve_expired_ttl
+        };
         Arc::new(CachingDnsResolver::with_stale_ttl(
             resolver,
-            Duration::from_secs(u64::from(config.dns.serve_expired_ttl)),
+            Duration::from_secs(u64::from(serve_expired_ttl)),
         ))
     } else {
         Arc::new(CachingDnsResolver::new(resolver))
@@ -1854,6 +1909,8 @@ fn take_name_server_policy_set(config: &mut CoreConfig) -> Arc<CompiledNameServe
                     DnsIpFilter::default(),
                 ),
             };
+            let purposes = server.purposes();
+            let has_domains = server.has_domains();
             Some(NameServerPolicy {
                 server: name_server,
                 tag: Some(tag),
@@ -1869,6 +1926,8 @@ fn take_name_server_policy_set(config: &mut CoreConfig) -> Arc<CompiledNameServe
                 final_query,
                 client_ip,
                 policy_id,
+                purposes,
+                has_domains,
             })
         })
         .collect();
@@ -1943,6 +2002,7 @@ fn host_only_dns_resolver_for_config(
         None,
         TransportDnsQueryStrategy::UseIp,
         DnsResolverRole::Bootstrap,
+        DnsLookupPurpose::Any,
     )
 }
 
@@ -2003,6 +2063,7 @@ fn configured_dns_resolver_from_config_with_transport(
         query_transport,
         query_strategy,
         DnsResolverRole::Destination,
+        DnsLookupPurpose::Any,
     )
 }
 
@@ -2014,6 +2075,7 @@ fn configured_dns_resolver_from_config_with_transport_mode(
     query_transport: Option<Arc<dyn DnsQueryTransport>>,
     query_strategy: TransportDnsQueryStrategy,
     role: DnsResolverRole,
+    purpose: DnsLookupPurpose,
 ) -> Arc<dyn DnsResolver> {
     let mut resolver = ConfiguredDnsResolver::new(dns_rules.static_hosts, Vec::new(), fallback);
     if let Some(name_servers) = dns_rules.name_servers {
@@ -2025,7 +2087,8 @@ fn configured_dns_resolver_from_config_with_transport_mode(
             config.dns.disable_fallback_if_match,
         )
         .with_query_strategy(query_strategy)
-        .with_parallel_query(config.dns.enable_parallel_query);
+        .with_parallel_query(config.dns.enable_parallel_query)
+        .with_purpose(purpose);
     if let Some(probe) = dns_rules.route_probe {
         // Servers that check their own routes read the probe here. The
         // global `UseSystem` narrows ahead of the destination cache instead,

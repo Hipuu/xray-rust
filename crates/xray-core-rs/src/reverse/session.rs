@@ -132,6 +132,7 @@ async fn serve_tcp(
         user: context.user(),
         protocol: protocol.map(crate::sniffing::SniffedProtocol::name),
         attributes: attributes.as_ref(),
+        process: None,
     };
     let selected = match context
         .router
@@ -140,7 +141,7 @@ async fn serve_tcp(
             &route_target,
             &dial_target,
             true,
-            context.dns.destination.as_ref(),
+            context.dns.routing.as_ref(),
         )
         .await
     {
@@ -224,7 +225,7 @@ async fn serve_tcp(
     // Refused before anything is dialed where the chain shares connections
     // (`TcpOutbound::reverse_refusal`); held as a blocked connection is.
     let refusal = tokio::select! {
-        result = outbound.reverse_refusal(context.dns.bootstrap.as_ref(), context.dialer.as_ref()) => Some(result),
+        result = outbound.reverse_refusal(context.dns.outbound_server.as_ref(), context.dialer.as_ref()) => Some(result),
         () = wait_for_connection_close(&mut connection_close) => None,
     };
     let opened = match refusal {
@@ -239,8 +240,8 @@ async fn serve_tcp(
                 open_tcp_stream_with_resolvers_and_dialer(
                     &outbound,
                     &dial_target,
-                    context.dns.destination.as_ref(),
-                    context.dns.bootstrap.as_ref(),
+                    context.dns.outbound_target.as_ref(),
+                    context.dns.outbound_server.as_ref(),
                     context.dialer.as_ref(),
                     client.as_ref(),
                 ),

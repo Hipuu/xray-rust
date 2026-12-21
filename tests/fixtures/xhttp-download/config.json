@@ -942,8 +942,14 @@
           }
         }
       },
-      "rustAccept": false,
+      "rustAccept": true,
       "goAccept": true,
+      "download": {
+        "address": "public.example.com",
+        "port": 8443,
+        "path": "/down",
+        "host": "download.test"
+      },
       "errorSuffix": "downloadSettings.address"
     }
   ]

@@ -12,8 +12,8 @@ use xray_routing::{
     DomainMatcherSetError, DomainRegexError,
 };
 pub use xray_routing::{
-    DnsHostTarget, DnsIpFilter, DomainHostIndex, DomainMatcher, DomainMatcherSet, DomainNameMode,
-    IpMatcherSet, RegexMatcher,
+    DnsHostTarget, DnsIpFilter, DnsLookupPurpose, DnsServerPurposes, DomainHostIndex,
+    DomainMatcher, DomainMatcherSet, DomainNameMode, IpMatcherSet, RegexMatcher,
 };
 use zeroize::Zeroize;
 
@@ -275,8 +275,12 @@ pub const DEFAULT_DNS_SERVER_TIMEOUT_MS: u64 = 4_000;
 /// The policy key of a DNS server entry that sets none of the fields the key
 /// reads, as Xray-core's config builder writes it.
 pub const DEFAULT_DNS_POLICY_KEY: &str =
-    "client=none|skip=0|qs=|tag=|domains=[]|expected=[]|expect=[]|unexpected=[]|";
+    "client=none|skip=0|qs=|tag=|purpose=[]|domains=[]|expected=[]|expect=[]|unexpected=[]|";
 pub const MAX_DNS_SERVE_EXPIRED_TTL_SECONDS: u32 = 24 * 60 * 60;
+/// Stale window used when the fork's `serveStale` is set without a positive
+/// `serveExpiredTTL`: the fork keeps expired records until its periodic cache
+/// cleanup runs every 300 seconds.
+pub const DEFAULT_DNS_STALE_TTL_SECONDS: u32 = 300;
 /// Largest millisecond value safe across Xray-core's duration conversions.
 ///
 /// Xray accepts larger `uint64` values, but its cached parallel-query context
@@ -303,6 +307,13 @@ pub struct DnsNameServerConfig {
     pub unexpected_ips: DnsIpFilter,
     /// Per-client synthetic inbound tag; empty inherits `dns.tag`.
     pub tag: String,
+    /// Fork-only diagnostic identifier (`id`); not used for selection.
+    pub id: String,
+    /// Lookup purposes this server is restricted to; empty serves every purpose.
+    pub purposes: DnsServerPurposes,
+    /// Whether the server entry itself carried domain rules (`domains`), as
+    /// opposed to the local rules a `localhost` entry receives.
+    pub has_domains: bool,
     /// Raw Xray `timeoutMs`; zero selects [`DEFAULT_DNS_SERVER_TIMEOUT_MS`].
     pub timeout_ms: u64,
     pub skip_fallback: bool,
@@ -373,16 +384,37 @@ impl DnsServerConfig {
         matches!(self, Self::Policy(server) if server.final_query)
     }
 
-    /// The key Xray-core v26.10.31's config builder gives this entry's
-    /// policy: its own `clientIp`, `skipFallback`, `queryStrategy` and `tag`,
-    /// and its domain and IP lists, as written. Adjacent servers with equal
-    /// keys race as one group under `enableParallelQuery`. A string entry has
-    /// the key of an object with none of those fields.
+    /// The key the fork's config builder gives this entry's policy: its own
+    /// `clientIp`, `skipFallback`, `queryStrategy`, `tag` and `purpose`, and
+    /// its domain and IP lists, as written. Adjacent servers with equal keys
+    /// race as one group under `enableParallelQuery`. A string entry has the
+    /// key of an object with none of those fields.
     pub fn policy_key(&self) -> &str {
         match self {
             Self::Policy(server) => &server.policy_key,
             Self::Ip(_) | Self::Domain { .. } => DEFAULT_DNS_POLICY_KEY,
         }
+    }
+
+    /// The fork's diagnostic identifier (`id`); empty when absent.
+    pub fn id(&self) -> &str {
+        match self {
+            Self::Policy(server) => &server.id,
+            Self::Ip(_) | Self::Domain { .. } => "",
+        }
+    }
+
+    /// Lookup purposes this server is restricted to; empty serves every one.
+    pub fn purposes(&self) -> DnsServerPurposes {
+        match self {
+            Self::Policy(server) => server.purposes,
+            Self::Ip(_) | Self::Domain { .. } => DnsServerPurposes::NONE,
+        }
+    }
+
+    /// Whether this server entry carried its own domain rules.
+    pub fn has_domains(&self) -> bool {
+        matches!(self, Self::Policy(server) if server.has_domains)
     }
 
     /// This server's own `clientIp`; only object entries can carry one.
@@ -469,6 +501,10 @@ pub struct RouteContext<'a> {
     pub protocol: Option<&'a str>,
     /// What the flow carries for `attrs`, such as an HTTP request's headers.
     pub attributes: Option<&'a ContentAttributes>,
+    /// The owning process as Xray-core names it in `process` rules: an app
+    /// UID string on Android, or an executable name elsewhere. `None` when the
+    /// core has no process lookup for this flow.
+    pub process: Option<&'a str>,
 }
 
 impl<'a> RouteContext<'a> {
@@ -481,6 +517,7 @@ impl<'a> RouteContext<'a> {
             user: None,
             protocol: None,
             attributes: None,
+            process: None,
         }
     }
 }
@@ -595,6 +632,8 @@ pub struct RoutingOrigin {
     pub local_ips: Option<IpMatcherSet>,
     pub local_ports: Option<Vec<RoutingPortRange>>,
     pub users: Option<RoutingUsers>,
+    /// Fork/Android `process` list: app UID strings (or executable names).
+    pub process: Vec<String>,
 }
 
 impl RoutingOrigin {
@@ -604,6 +643,7 @@ impl RoutingOrigin {
             && self.local_ips.is_none()
             && self.local_ports.is_none()
             && self.users.is_none()
+            && self.process.is_empty()
     }
 
     /// `sourcePort`, `localPort` and `user`, which Xray-core checks before
@@ -731,6 +771,7 @@ impl RoutingRule {
             && self.matches_protocol(route.protocol)
             && self.matches_port(target_port)
             && self.origin.matches_ports_and_user(route)
+            && self.matches_process(route.process)
             && self.matches_attributes(route.attributes)
             && self.matches_ip(target_ip)
             && self.origin.matches_ips(route)
@@ -793,6 +834,24 @@ impl RoutingRule {
         self.attributes
             .as_ref()
             .is_none_or(|patterns| patterns.matches(attributes))
+    }
+
+    /// Whether the flow's `process` matches this rule's `process` list, as
+    /// Magic V2Ray's fork matches it (app UID strings on Android). A flow with
+    /// no process lookup never matches a nonempty list, as in the fork when
+    /// its lookup fails.
+    pub fn matches_process(&self, process: Option<&str>) -> bool {
+        if self.origin.process.is_empty() {
+            return true;
+        }
+        process
+            .filter(|process| !process.is_empty())
+            .is_some_and(|process| {
+                self.origin
+                    .process
+                    .iter()
+                    .any(|candidate| candidate == process)
+            })
     }
 
     pub fn matches_port(&self, target_port: Option<u16>) -> bool {
@@ -1560,6 +1619,9 @@ pub struct HysteriaSettings {
     /// Salamander's `packetSize` when its upper bound is positive, which
     /// selects Gecko in Xray: `1 <= from <= to <= 2048`.
     pub gecko_packet_size: Option<FragmentRange>,
+    /// Fork-only Hysteria `udpIdleTimeout` in seconds; zero means the fork's
+    /// default of 60 seconds.
+    pub udp_idle_timeout: u32,
 }
 
 impl fmt::Debug for HysteriaSettings {
@@ -1568,6 +1630,7 @@ impl fmt::Debug for HysteriaSettings {
             .field("auth", &"<redacted>")
             .field("salamander", &self.salamander_password.is_some())
             .field("gecko_packet_size", &self.gecko_packet_size)
+            .field("udp_idle_timeout", &self.udp_idle_timeout)
             .finish()
     }
 }

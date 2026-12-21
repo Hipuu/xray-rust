@@ -1050,8 +1050,8 @@
     },
     {
       "name": "lan-not-opted-in",
-      "accepted": false,
-      "errorPath": "$.inbounds[0].listen",
+      "accepted": true,
+      "warningPath": "$.inbounds[0].listen",
       "base": "loopback-policy",
       "set": {
         "/inbounds/0/listen": "0.0.0.0"

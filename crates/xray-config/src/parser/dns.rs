@@ -9,6 +9,13 @@ fn is_system_dns_server(address: &str) -> bool {
     address.eq_ignore_ascii_case("localhost")
 }
 
+/// Magic V2Ray's fork `localdns` name: the device's own DNS resolvers. The
+/// fork fetches their IPs over `MV_DNS_SYSTEM_FD` when inherited; this core
+/// asks the platform resolver through the same system-DNS transport.
+fn is_local_dns_server(address: &str) -> bool {
+    address.eq_ignore_ascii_case("localdns") || address.eq_ignore_ascii_case("dns-gateway.local")
+}
+
 /// The rules Xray-core's `localTLDsAndDotlessDomainsRules` adds to a
 /// `localhost` client's `domains`, so that dotless names and the local and
 /// reserved suffixes are asked of the system resolver first.
@@ -315,6 +322,9 @@ pub(super) fn dns_stream_server_policy(
         expected_ips: DnsIpFilter::default(),
         unexpected_ips: DnsIpFilter::default(),
         tag: String::new(),
+        id: String::new(),
+        purposes: DnsServerPurposes::NONE,
+        has_domains: false,
         timeout_ms: 0,
         skip_fallback: false,
         query_strategy: DnsQueryStrategy::UseIp,
@@ -356,6 +366,23 @@ pub(super) fn fake_ip_usable_address_count(pool: IpCidr) -> u64 {
     }
 
     usable
+}
+
+/// The fork's FakeDNS LRU limit: Go accepts `poolSize` while
+/// `log2(poolSize) < rooms`, i.e. up to `2^rooms - 1` (65,535 for a /16). The
+/// WebUI emits `198.19.0.0/16` with `poolSize: 65535`, one more than the
+/// allocatable span after excluding network/broadcast/reserved addresses; the
+/// runtime clamps the mapping capacity to the allocatable span.
+fn fake_ip_go_pool_size_limit(pool: IpCidr) -> u64 {
+    if !matches!(pool.network(), IpAddr::V4(_)) {
+        return 0;
+    }
+    let address_count = 1_u64 << u32::from(32 - pool.prefix());
+    if address_count > 2 {
+        address_count - 1
+    } else {
+        fake_ip_usable_address_count(pool)
+    }
 }
 
 /// Xray-core's root `fakeDns`: one pool object or an array of them.
@@ -420,12 +447,6 @@ impl Parser<'_> {
                 "dns serveStale requires caching; disableCache must be false",
             );
         }
-        if serve_stale && serve_expired_ttl == 0 {
-            self.error(
-                "$.dns.serveExpiredTTL",
-                "dns serveStale requires an explicit nonzero bounded serveExpiredTTL",
-            );
-        }
         if serve_expired_ttl > MAX_DNS_SERVE_EXPIRED_TTL_SECONDS {
             self.error(
                 "$.dns.serveExpiredTTL",
@@ -442,10 +463,17 @@ impl Parser<'_> {
             fake_dns_server,
             query_strategy,
         );
+        let use_system_hosts = self
+            .optional_bool_at(dns, "useSystemHosts", "$.dns.useSystemHosts".to_owned())
+            .unwrap_or(false);
+        let mut hosts = self.parse_dns_hosts(dns);
+        if use_system_hosts {
+            self.merge_system_hosts(&mut hosts);
+        }
         DnsConfig {
             fake_ip,
             servers,
-            hosts: self.parse_dns_hosts(dns),
+            hosts,
             tag: self
                 .nullable_string_at(dns, "tag", "$.dns.tag".to_owned())
                 .unwrap_or_default()
@@ -729,11 +757,14 @@ impl Parser<'_> {
             self.error(size_path, "fakeDns ipPool has no usable addresses");
             return None;
         }
+        let max_pool_size = fake_ip_go_pool_size_limit(pool).max(usable);
         let pool_size = match pool_size {
-            Some(size) if u64::from(size) > usable => {
+            Some(size) if u64::from(size) > max_pool_size => {
                 self.error(
                     size_path,
-                    format!("fakeDns poolSize exceeds the {usable} usable addresses in ipPool"),
+                    format!(
+                        "fakeDns poolSize exceeds the {max_pool_size} allowed addresses in ipPool"
+                    ),
                 );
                 return None;
             }
@@ -749,11 +780,15 @@ impl Parser<'_> {
         })
     }
 
-    /// A `fakedns` server entry, checked as an object entry is, and whether
-    /// it has `domains`. `None` for any other entry.
-    fn fake_dns_server_entry(&mut self, server: &Value, path: &str) -> Option<bool> {
+    /// A `fakedns` server entry, checked as an object entry is. Returns
+    /// `(has_domains, matches_all_names)`, where the second is set when the
+    /// entry's own `domains` list is the fork helper's catch-all
+    /// `["regexp:.+"]`. `None` for any other entry.
+    fn fake_dns_server_entry(&mut self, server: &Value, path: &str) -> Option<(bool, bool)> {
         match server {
-            Value::String(address) if address.eq_ignore_ascii_case("fakedns") => Some(false),
+            Value::String(address) if address.eq_ignore_ascii_case("fakedns") => {
+                Some((false, false))
+            }
             Value::Object(_)
                 if server
                     .get("address")
@@ -761,8 +796,25 @@ impl Parser<'_> {
                     .is_some_and(|address| address.eq_ignore_ascii_case("fakedns")) =>
             {
                 self.reject_unknown_fields(server, path, &surface::DNS_SERVER);
+                let purposes = self
+                    .parse_dns_server_purposes(server, path)
+                    .unwrap_or(DnsServerPurposes::NONE);
+                if purposes.contains_purpose(DnsLookupPurpose::Outbound) {
+                    self.error(
+                        format!("{path}.purpose"),
+                        "fakedns cannot serve the outbound purpose, a FakeIP cannot be dialed",
+                    );
+                }
+                let raw_domains = go_string_list(server.get("domains"));
+                let matches_all_names = !raw_domains.is_empty()
+                    && raw_domains
+                        .iter()
+                        .all(|domain| domain.trim().eq_ignore_ascii_case("regexp:.+"));
                 let domains = self.parse_dns_server_domains(server, path, false);
-                Some(domains.is_some_and(|domains| !domains.is_empty()))
+                Some((
+                    domains.is_some_and(|domains| !domains.is_empty()),
+                    matches_all_names,
+                ))
             }
             _ => None,
         }
@@ -795,13 +847,15 @@ impl Parser<'_> {
         // Xray-core's `fakedns` client is no wire server: it maps onto
         // `dns.fakeIp`, and destination lookups never ask it, as Xray-core's
         // internal lookups skip it.
-        let mut fake_dns: Option<(String, usize, bool)> = None;
+        let mut fake_dns: Option<(String, usize, bool, bool)> = None;
         let mut others_have_domains = false;
         let mut parsed = Vec::with_capacity(servers.len());
         for (index, server) in servers.iter().enumerate() {
             let path = format!("$.dns.servers[{index}]");
-            if let Some(has_domains) = self.fake_dns_server_entry(server, &path) {
-                fake_dns.get_or_insert((path, index, has_domains));
+            if let Some((has_domains, matches_all_names)) =
+                self.fake_dns_server_entry(server, &path)
+            {
+                fake_dns.get_or_insert((path, index, has_domains, matches_all_names));
                 continue;
             }
             // A `localhost` server has Xray-core's local rules as domains
@@ -826,11 +880,75 @@ impl Parser<'_> {
             };
             parsed.extend(server);
         }
-        let fake_dns = fake_dns.map(|(path, index, has_domains)| FakeDnsServer {
-            path,
-            every_name: index == 0 && !has_domains && !others_have_domains,
-        });
+        let fake_dns =
+            fake_dns.map(
+                |(path, index, has_domains, matches_all_names)| FakeDnsServer {
+                    path,
+                    every_name: index == 0
+                        && (matches_all_names || (!has_domains && !others_have_domains)),
+                },
+            );
         (parsed, fake_dns)
+    }
+
+    /// A fork-only server `purpose`, a Go `StringList` of lookup kinds
+    /// (`routing`, `outbound`, `hijack`, case-insensitive, trimmed and
+    /// deduplicated). Empty or absent serves every purpose.
+    fn parse_dns_server_purposes(
+        &mut self,
+        server: &Value,
+        path: &str,
+    ) -> Option<DnsServerPurposes> {
+        let purpose_path = format!("{path}.purpose");
+        let Some(raw) = server.get("purpose") else {
+            return Some(DnsServerPurposes::NONE);
+        };
+        let values: Vec<(&str, String)> = match raw {
+            Value::Null => Vec::new(),
+            Value::String(text) => text
+                .split(',')
+                .map(|value| (value, purpose_path.clone()))
+                .collect(),
+            Value::Array(items) => {
+                let mut values = Vec::with_capacity(items.len());
+                for (index, item) in items.iter().enumerate() {
+                    let Some(value) = item.as_str() else {
+                        self.error(
+                            format!("{purpose_path}[{index}]"),
+                            "dns server purpose must be a string",
+                        );
+                        return None;
+                    };
+                    values.push((value, format!("{purpose_path}[{index}]")));
+                }
+                values
+            }
+            _ => {
+                self.error(
+                    purpose_path,
+                    "dns server purpose must be a string or an array",
+                );
+                return None;
+            }
+        };
+        let mut purposes = DnsServerPurposes::NONE;
+        for (value, value_path) in values {
+            match value.trim().to_ascii_lowercase().as_str() {
+                "routing" => purposes.insert(DnsLookupPurpose::Routing),
+                "outbound" => purposes.insert(DnsLookupPurpose::Outbound),
+                "hijack" => purposes.insert(DnsLookupPurpose::Hijack),
+                _ => {
+                    self.error(
+                        value_path,
+                        format!(
+                            "unknown dns server purpose `{value}`; expected routing, outbound or hijack"
+                        ),
+                    );
+                    return None;
+                }
+            }
+        }
+        Some(purposes)
     }
 
     pub(super) fn parse_dns_name_server(
@@ -856,7 +974,8 @@ impl Parser<'_> {
         };
         let port = if port == 0 { 53 } else { port };
         let system = is_system_dns_server(address);
-        let (transport, endpoint, https_path) = if system {
+        let local_dns = is_local_dns_server(address);
+        let (transport, endpoint, https_path) = if system || local_dns {
             (DnsServerTransport::System, system_dns_endpoint(), None)
         } else {
             match parse_dns_https_server_uri(address) {
@@ -912,6 +1031,14 @@ impl Parser<'_> {
             .nullable_string_at(server, "tag", format!("{path}.tag"))
             .unwrap_or_default()
             .to_owned();
+        let id = self
+            .nullable_string_at(server, "id", format!("{path}.id"))
+            .unwrap_or_default()
+            .to_owned();
+        let purposes = self
+            .parse_dns_server_purposes(server, path)
+            .unwrap_or(DnsServerPurposes::NONE);
+        let has_domains = !go_string_list(server.get("domains")).is_empty();
         let skip_fallback = self
             .optional_bool_at(server, "skipFallback", format!("{path}.skipFallback"))
             .unwrap_or(false);
@@ -926,6 +1053,9 @@ impl Parser<'_> {
             expected_ips,
             unexpected_ips,
             tag,
+            id,
+            purposes,
+            has_domains,
             timeout_ms,
             skip_fallback,
             query_strategy,
@@ -967,6 +1097,7 @@ impl Parser<'_> {
             normalize(tag)
         ));
         for (field, name) in [
+            ("purpose", "purpose"),
             ("domains", "domains"),
             ("expectedIPs", "expected"),
             ("expectIPs", "expect"),
@@ -1171,6 +1302,13 @@ impl Parser<'_> {
             }
             return Some(policy);
         }
+        if is_local_dns_server(server) {
+            return Some(dns_stream_server_policy(
+                DnsServerTransport::System,
+                system_dns_endpoint(),
+                None,
+            ));
+        }
         match parse_dns_https_server_uri(server) {
             Ok(Some((transport, endpoint, https_path))) => {
                 return Some(dns_stream_server_policy(
@@ -1282,6 +1420,81 @@ impl Parser<'_> {
         }
 
         index
+    }
+
+    /// The fork's `useSystemHosts`: reads the platform hosts file into the
+    /// static hosts index, after the configuration's own `hosts` entries (which
+    /// win for the same exact name, as the fork's static matcher does).
+    fn merge_system_hosts(&mut self, index: &mut DomainHostIndex<DnsHostTarget>) {
+        #[cfg(windows)]
+        let path = std::env::var_os("SystemRoot")
+            .map(|root| {
+                PathBuf::from(root)
+                    .join("System32")
+                    .join("drivers")
+                    .join("etc")
+                    .join("hosts")
+            })
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32\drivers\etc\hosts"));
+        #[cfg(not(windows))]
+        let path = PathBuf::from("/etc/hosts");
+        let raw = match std::fs::read_to_string(&path) {
+            Ok(raw) => raw,
+            Err(error) => {
+                self.warning(
+                    "$.dns.useSystemHosts",
+                    format!(
+                        "system hosts file `{}` could not be read and is ignored: {error}",
+                        path.display()
+                    ),
+                );
+                return;
+            }
+        };
+
+        let mut entries: Vec<(String, Vec<IpAddr>)> = Vec::new();
+        for line in raw.lines() {
+            let line = line.split('#').next().unwrap_or_default();
+            let mut fields = line.split_whitespace();
+            let Some(address) = fields.next() else {
+                continue;
+            };
+            let Ok(ip) = address.parse::<IpAddr>() else {
+                continue;
+            };
+            for name in fields {
+                let name = name.trim_end_matches('.').to_ascii_lowercase();
+                if name.is_empty() {
+                    continue;
+                }
+                match entries.iter_mut().find(|(known, _)| *known == name) {
+                    Some((_, ips)) => {
+                        if !ips.contains(&ip) {
+                            ips.push(ip);
+                        }
+                    }
+                    None => entries.push((name, vec![ip])),
+                }
+            }
+        }
+
+        let remaining = self.matcher_budget.remaining_domain_matchers();
+        let mut consumed = 0;
+        for (name, ips) in entries {
+            if consumed >= remaining {
+                self.domain_matcher_budget_error("$.dns.useSystemHosts");
+                break;
+            }
+            let target = match ips.as_slice() {
+                [ip] => DnsHostTarget::Ip(*ip),
+                _ => DnsHostTarget::Ips(ips),
+            };
+            index.insert(DomainMatcher::Full(name), target);
+            consumed += 1;
+        }
+        if consumed > 0 && !self.matcher_budget.consume_domain_matchers(consumed) {
+            self.domain_matcher_budget_error("$.dns.useSystemHosts");
+        }
     }
 
     /// A `dns.hosts` key, a domain rule as Xray-core's
