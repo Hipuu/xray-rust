@@ -1,5 +1,12 @@
 use super::*;
-use std::{future::poll_fn, net::Ipv4Addr};
+use std::future::poll_fn;
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios"
+))]
+use std::net::Ipv4Addr;
 
 /// An inner socket that records what is sent and hands out what is queued,
 /// each entry one read: its bytes and their GRO stride.

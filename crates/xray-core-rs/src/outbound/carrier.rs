@@ -269,6 +269,7 @@ pub(super) fn build_connector(
                 verify_peer_cert_by_name: tls.verify_peer_cert_by_name.clone(),
                 alpn: tls.alpn.clone(),
                 fingerprint: tls.fingerprint.clone(),
+                spoof: Default::default(),
             })
         }
         StreamSecurity::Reality(reality) => ConnectorConfig::Reality(RealityClientConfig {
@@ -759,6 +760,7 @@ pub(super) fn realm_config(
                 .unwrap_or_default(),
             alpn: Vec::new(),
             fingerprint: None,
+            spoof: Default::default(),
         }
     });
     Arc::new(RealmConfig {

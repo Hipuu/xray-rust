@@ -84,7 +84,7 @@ fn block_delay_draws_whole_seconds_from_the_range() {
 
 #[tokio::test(start_paused = true)]
 async fn a_blocked_stream_discards_writes_and_fails_after_the_delay() {
-    let mut stream = BlockedStream::new(Duration::from_secs(40));
+    let mut stream = BlockedStream::new(Duration::from_secs(40), Vec::new());
     stream.write_all(b"swallowed").await.unwrap();
     let started = Instant::now();
     let mut buffer = [0; 8];
@@ -94,8 +94,43 @@ async fn a_blocked_stream_discards_writes_and_fails_after_the_delay() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_firewall_reply_is_written_then_the_connection_closes_one_second_later() {
+    let reply = b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n".to_vec();
+    let mut stream = BlockedStream::new(Duration::ZERO, reply.clone());
+    stream.write_all(b"swallowed").await.unwrap();
+    let started = Instant::now();
+    let mut received = Vec::new();
+    let mut buffer = [0; 12];
+    while received.len() < reply.len() {
+        let n = stream.read(&mut buffer).await.unwrap();
+        assert_ne!(n, 0);
+        received.extend_from_slice(&buffer[..n]);
+    }
+    assert_eq!(received, reply);
+    let error = stream.read(&mut buffer).await.unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
+    assert_eq!(started.elapsed(), Duration::from_secs(1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_firewall_reply_holds_for_the_delay_after_the_one_second_sleep() {
+    let mut stream = BlockedStream::new(Duration::from_secs(5), b"denied".to_vec());
+    let started = Instant::now();
+    let mut received = Vec::new();
+    let mut buffer = [0; 8];
+    while received.len() < 6 {
+        let n = stream.read(&mut buffer).await.unwrap();
+        received.extend_from_slice(&buffer[..n]);
+    }
+    assert_eq!(received, b"denied");
+    let error = stream.read(&mut buffer).await.unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
+    assert_eq!(started.elapsed(), Duration::from_secs(6));
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_blocked_stream_ends_when_the_client_is_done() {
-    let stream = BlockedStream::new(Duration::from_secs(40));
+    let stream = BlockedStream::new(Duration::from_secs(40), Vec::new());
     let (mut reader, mut writer) = tokio::io::split(stream);
     let started = Instant::now();
     let read = tokio::spawn(async move {

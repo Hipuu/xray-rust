@@ -75,7 +75,7 @@ impl Parser<'_> {
         let udp_idle_timeout = match settings.get("udpIdleTimeout") {
             None | Some(Value::Null) => 0,
             Some(value) => match value.as_i64() {
-                Some(seconds) if seconds == 0 => 0,
+                Some(0) => 0,
                 Some(seconds) if (2..=600).contains(&seconds) => seconds as u32,
                 Some(_) => {
                     self.error(

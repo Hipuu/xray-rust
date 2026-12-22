@@ -275,12 +275,19 @@ fn final_rule_delay_and_log_level_read_as_xray_reads_them() {
         "finalRules": [{"action": "block", "delay": 7, "blockDelay": "1-2"}]
     })));
     assert_eq!(settings.final_rules[0].block_delay, seconds(1, 2));
-    assert_eq!(warned, ["$.outbounds[0].settings.finalRules[0].blockDelay"]);
+    assert_eq!(
+        warned,
+        [
+            "$.outbounds[0].settings.finalRules",
+            "$.outbounds[0].settings.finalRules[0].blockDelay"
+        ]
+    );
     let (settings, warned) = warnings(&freedom(json!({
         "finalRules": [{"action": "block", "delay": 7, "blockDelay": null}]
     })));
     assert_eq!(settings.final_rules[0].block_delay, seconds(7, 7));
-    assert!(warned.is_empty(), "{warned:?}");
+    // `finalRules` is the deprecated alias of `firewall` in the Magic V2Ray fork.
+    assert_eq!(warned, ["$.outbounds[0].settings.finalRules"], "{warned:?}");
 
     let level = |raw: Value| final_rule(json!({"action": "block", "logLevel": raw})).log_level;
     assert_eq!(level(Value::Null), FreedomRuleLogLevel::Info);
@@ -472,7 +479,97 @@ fn final_rules_are_ignored_through_dialer_proxy() {
         {"tag": "next", "protocol": "freedom"}
     ]}));
     assert!(settings.final_rules.is_empty());
-    assert_eq!(warnings, ["$.outbounds[0].settings.finalRules"]);
+    assert_eq!(
+        warnings,
+        [
+            "$.outbounds[0].settings.finalRules",
+            "$.outbounds[0].settings.finalRules"
+        ]
+    );
+}
+
+#[test]
+fn firewall_is_the_current_name_and_wins_over_final_rules() {
+    // Magic V2Ray fork: `firewall` is Xray-core's current list, `finalRules`
+    // its deprecated alias; `firewall` wins when both are present.
+    let settings = parse(json!({
+        "firewall": [{"action": "block", "delay": 0, "logLevel": "none", "reply": {"type": "http"}}]
+    }));
+    assert_eq!(settings.final_rules.len(), 1);
+    let rule = &settings.final_rules[0];
+    assert_eq!(
+        rule.block_delay,
+        Some(xray_config::FreedomBlockDelay {
+            min_secs: 0,
+            max_secs: 0
+        })
+    );
+    assert_eq!(rule.log_level, xray_config::FreedomRuleLogLevel::None);
+    assert!(rule
+        .reply
+        .as_ref()
+        .is_some_and(|reply| reply.starts_with(b"HTTP/1.1 403 Forbidden\r\n")
+            && reply.ends_with(b"\r\n\r\n")));
+
+    let (settings, warned) = warnings(&json!({"outbounds": [{"protocol": "freedom", "settings": {
+        "firewall": [{"action": "block", "ip": ["192.0.2.1"]}],
+        "finalRules": [{"action": "allow"}]
+    }}]}));
+    assert_eq!(settings.final_rules.len(), 1);
+    assert_eq!(
+        settings.final_rules[0].action,
+        xray_config::FreedomRuleAction::Block
+    );
+    assert_eq!(warned, ["$.outbounds[0].settings.finalRules"]);
+
+    // finalRules is still used when firewall is absent or null.
+    let settings = parse(json!({
+        "firewall": null,
+        "finalRules": [{"action": "block", "reply": {"type": "custom", "customResponseData": "YmxvY2tlZA=="}}]
+    }));
+    assert_eq!(
+        settings.final_rules[0].reply.as_deref(),
+        Some(&b"blocked"[..])
+    );
+    // reply type none/empty writes nothing.
+    assert_eq!(
+        parse(json!({"firewall": [{"action": "block", "reply": {"type": "none"}}]})).final_rules[0]
+            .reply,
+        None
+    );
+    assert_eq!(
+        parse(json!({"firewall": [{"action": "block", "reply": {}}]})).final_rules[0].reply,
+        None
+    );
+}
+
+#[test]
+fn firewall_reply_validation_matches_the_fork() {
+    for (settings, expected_path) in [
+        (
+            json!({"firewall": [{"action": "block", "reply": {"type": "smtp"}}]}),
+            "$.outbounds[0].settings.firewall[0].reply",
+        ),
+        (
+            json!({"firewall": [{"action": "block", "reply": {"type": "custom", "customResponseData": "!!!"}}]}),
+            "$.outbounds[0].settings.firewall[0].reply.customResponseData",
+        ),
+        (
+            json!({"firewall": [{"action": "allow", "reply": {"type": "http"}}]}),
+            "$.outbounds[0].settings.firewall[0].reply",
+        ),
+        (
+            json!({"firewall": [{"action": "block", "reply": "http"}]}),
+            "$.outbounds[0].settings.firewall[0].reply",
+        ),
+        (
+            json!({"firewall": "block"}),
+            "$.outbounds[0].settings.firewall",
+        ),
+    ] {
+        let (path, _) = rejection(settings.clone());
+        assert_eq!(path, expected_path, "{settings}");
+    }
 }
 
 #[test]
@@ -488,6 +585,7 @@ fn an_empty_condition_matches_nothing_and_an_absent_one_everything() {
         ip_matchers: None,
         block_delay: None,
         log_level: Default::default(),
+        reply: None,
     };
     let ip: IpAddr = "192.0.2.1".parse().unwrap();
     assert!(any.applies(Network::Tcp, ip, 1));

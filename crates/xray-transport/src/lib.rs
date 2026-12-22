@@ -58,6 +58,7 @@ mod socket_options;
 pub mod stream;
 mod system_records;
 mod tls;
+mod tls_spoof;
 mod tls_stream;
 mod utls_profiles;
 mod utls_shaping;
@@ -127,6 +128,36 @@ pub struct TlsClientConfig {
     /// mean no shaping; `None` is the value used by call sites that predate
     /// fingerprint support.
     pub fingerprint: Option<String>,
+    /// Magic V2Ray fork SNI spoofing (`tlsSettings.spoof*`): a fake
+    /// ClientHello naming `spoof` is sent before the real handshake.
+    pub spoof: TlsSpoofConfig,
+}
+
+/// Magic V2Ray fork SNI spoofing settings (`tlsSettings.spoof`,
+/// `spoofMethod`, `spoofCount`, `spoofTTL`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct TlsSpoofConfig {
+    /// SNI forged in the fake ClientHello; empty disables spoofing.
+    pub spoof: String,
+    /// Corruption method: `wrong-sequence` (empty default), `wrong-checksum`,
+    /// `wrong-ack`, `wrong-md5`, `wrong-timestamp`, `low-ttl` or `decoy222`.
+    pub method: String,
+    /// How many writes trigger an injection; 0 and 1 both mean one shot.
+    pub count: i32,
+    /// IP TTL of the fake packet for `low-ttl` / `decoy222` (0 = default /
+    /// measured).
+    pub ttl: i32,
+}
+
+/// The TCP socket under a transport stream, used by Magic V2Ray fork TLS
+/// spoofing (`tls_spoof`) to read sequence numbers and open the raw socket
+/// against the same flow.
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug)]
+pub struct TcpSocketInfo {
+    pub fd: std::os::fd::RawFd,
+    pub local: SocketAddr,
+    pub remote: SocketAddr,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -267,6 +298,13 @@ pub trait TransportStream: AsyncRead + AsyncWrite + Send + Unpin {
         None
     }
 
+    /// The TCP socket under this stream when the stream is a bare socket or
+    /// masks over one. TLS spoofing uses it for the raw-socket injection.
+    #[cfg(unix)]
+    fn tcp_socket_info(&self) -> Option<TcpSocketInfo> {
+        None
+    }
+
     fn poll_read_direct(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -309,6 +347,15 @@ impl TransportStream for TcpStream {
     fn into_io_halves(self: Box<Self>) -> (ParallelRead, ParallelWrite) {
         let (read, write) = (*self).into_split();
         (Box::new(read), Box::new(write))
+    }
+
+    #[cfg(unix)]
+    fn tcp_socket_info(&self) -> Option<TcpSocketInfo> {
+        Some(TcpSocketInfo {
+            fd: self.as_raw_fd(),
+            local: self.local_addr().ok()?,
+            remote: self.peer_addr().ok()?,
+        })
     }
 
     #[cfg(target_os = "linux")]

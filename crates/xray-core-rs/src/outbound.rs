@@ -371,6 +371,7 @@ pub(crate) enum DnsTcpConnector {
         verify_peer_cert_by_name: Vec<String>,
         alpn: Vec<String>,
         fingerprint: Option<String>,
+        spoof: xray_transport::TlsSpoofConfig,
     },
 }
 
@@ -607,6 +608,7 @@ impl DnsOutbound {
                 verify_peer_cert_by_name,
                 alpn,
                 fingerprint,
+                spoof,
             } => {
                 let server_name = match &target.addr {
                     RoutingTargetAddr::Domain(domain) if !domain.is_empty() => domain.clone(),
@@ -622,6 +624,7 @@ impl DnsOutbound {
                     verify_peer_cert_by_name: verify_peer_cert_by_name.clone(),
                     alpn: alpn.clone(),
                     fingerprint: fingerprint.clone(),
+                    spoof: spoof.clone(),
                 }))
             }
         }
@@ -982,6 +985,7 @@ impl FreedomOutbound {
             ip_matchers: None,
             block_delay: None,
             log_level: xray_config::FreedomRuleLogLevel::Warning,
+            reply: None,
         }
     }
 
@@ -1000,6 +1004,7 @@ impl FreedomOutbound {
         )?;
         Some(Box::new(final_rules::BlockedStream::new(
             final_rules::block_delay(rule),
+            rule.reply.clone().unwrap_or_default(),
         )))
     }
 
@@ -4733,25 +4738,35 @@ fn build_freedom_tcp_outbound(
 fn dns_tcp_connector(stream: &StreamSettings) -> Result<DnsTcpConnector, CoreError> {
     match &stream.security {
         StreamSecurity::None => Ok(DnsTcpConnector::Static(ConnectorConfig::Tcp)),
-        StreamSecurity::Tls(tls) => match tls.server_name.as_deref() {
-            Some(server_name) if !server_name.is_empty() => Ok(DnsTcpConnector::Static(
-                ConnectorConfig::Tls(TlsClientConfig {
-                    server_name: server_name.to_owned(),
+        StreamSecurity::Tls(tls) => {
+            let spoof = xray_transport::TlsSpoofConfig {
+                spoof: tls.spoof.spoof.clone(),
+                method: tls.spoof.method.clone(),
+                count: tls.spoof.count,
+                ttl: tls.spoof.ttl,
+            };
+            match tls.server_name.as_deref() {
+                Some(server_name) if !server_name.is_empty() => Ok(DnsTcpConnector::Static(
+                    ConnectorConfig::Tls(TlsClientConfig {
+                        server_name: server_name.to_owned(),
+                        allow_insecure: tls.allow_insecure,
+                        pinned_peer_cert_sha256: tls.pinned_peer_cert_sha256.clone(),
+                        verify_peer_cert_by_name: tls.verify_peer_cert_by_name.clone(),
+                        alpn: tls.alpn.clone(),
+                        fingerprint: tls.fingerprint.clone(),
+                        spoof,
+                    }),
+                )),
+                Some(_) | None => Ok(DnsTcpConnector::TlsFromTarget {
                     allow_insecure: tls.allow_insecure,
                     pinned_peer_cert_sha256: tls.pinned_peer_cert_sha256.clone(),
                     verify_peer_cert_by_name: tls.verify_peer_cert_by_name.clone(),
                     alpn: tls.alpn.clone(),
                     fingerprint: tls.fingerprint.clone(),
+                    spoof,
                 }),
-            )),
-            Some(_) | None => Ok(DnsTcpConnector::TlsFromTarget {
-                allow_insecure: tls.allow_insecure,
-                pinned_peer_cert_sha256: tls.pinned_peer_cert_sha256.clone(),
-                verify_peer_cert_by_name: tls.verify_peer_cert_by_name.clone(),
-                alpn: tls.alpn.clone(),
-                fingerprint: tls.fingerprint.clone(),
-            }),
-        },
+            }
+        }
         StreamSecurity::Reality(reality) => Ok(DnsTcpConnector::Static(ConnectorConfig::Reality(
             RealityClientConfig {
                 server_name: reality.server_name.clone(),
@@ -5459,7 +5474,8 @@ pub(crate) async fn open_vless_reverse_tunnel(
     let stream = loop {
         // A refused tunnel is held as a blocked connection is.
         if let Some(delay) = refusal {
-            break Box::new(final_rules::BlockedStream::new(delay)) as BoxedTransportStream;
+            break Box::new(final_rules::BlockedStream::new(delay, Vec::new()))
+                as BoxedTransportStream;
         }
         match open_reverse_carrier(vless, proxy, bootstrap_resolver, transport_dialer).await {
             Ok(stream) => break stream,
@@ -6176,6 +6192,7 @@ mod tests {
                     pinned_peer_cert_sha256: vec![[0x11; 32]],
                     verify_peer_cert_by_name: vec!["resolver-cert.example".to_owned()],
                     alpn: Vec::new(),
+                    spoof: Default::default(),
                 }),
                 quic_params: None,
                 tcp_fragment: None,
@@ -6210,6 +6227,7 @@ mod tests {
                 verify_peer_cert_by_name: vec!["resolver-cert.example".to_owned()],
                 alpn: Vec::new(),
                 fingerprint: None,
+                spoof: Default::default(),
             })
         );
         assert!(!explicit.supports_direct_udp());
@@ -6228,6 +6246,7 @@ mod tests {
                         pinned_peer_cert_sha256: vec![[0x22; 32]],
                         verify_peer_cert_by_name: vec!["dynamic-cert.example".to_owned()],
                         alpn: Vec::new(),
+                        spoof: Default::default(),
                     }),
                     quic_params: None,
                     tcp_fragment: None,
@@ -6257,6 +6276,7 @@ mod tests {
                     verify_peer_cert_by_name: vec!["dynamic-cert.example".to_owned()],
                     alpn: Vec::new(),
                     fingerprint: None,
+                    spoof: Default::default(),
                 })
             );
         }
@@ -6275,6 +6295,7 @@ mod tests {
                 pinned_peer_cert_sha256: vec![[0x33; 32]],
                 verify_peer_cert_by_name: vec!["cert.example".to_owned()],
                 alpn: vec!["http/1.1".to_owned()],
+                spoof: Default::default(),
             }),
             quic_params: None,
             tcp_fragment: None,
@@ -6319,6 +6340,7 @@ mod tests {
                     pinned_peer_cert_sha256: vec![[0x44; 32]],
                     verify_peer_cert_by_name: vec!["cert.example".to_owned()],
                     alpn: vec!["h2".to_owned()],
+                    spoof: Default::default(),
                 }),
                 quic_params: None,
                 tcp_fragment: None,
@@ -6349,6 +6371,7 @@ mod tests {
                 verify_peer_cert_by_name: vec!["cert.example".to_owned()],
                 alpn: vec!["h2".to_owned()],
                 fingerprint: Some("firefox".to_owned()),
+                spoof: Default::default(),
             })
         );
     }
@@ -6379,6 +6402,7 @@ mod tests {
                 verify_peer_cert_by_name: vec!["cert.example".to_owned()],
                 allow_insecure: false,
                 alpn: vec!["h2".to_owned()],
+                spoof: Default::default(),
             });
 
             let built = build_vless_tcp_outbound(&outbound).expect("build pinned VLESS TLS");
@@ -6391,6 +6415,7 @@ mod tests {
                     verify_peer_cert_by_name: vec!["cert.example".to_owned()],
                     alpn: vec!["h2".to_owned()],
                     fingerprint: Some("unsafe".to_owned()),
+                    spoof: Default::default(),
                 })
             );
         }
@@ -6602,6 +6627,7 @@ mod tests {
                     pinned_peer_cert_sha256: Vec::new(),
                     verify_peer_cert_by_name: Vec::new(),
                     alpn: Vec::new(),
+                    spoof: Default::default(),
                 }),
                 quic_params: None,
                 tcp_fragment: None,
@@ -9310,6 +9336,7 @@ mod tests {
             pinned_peer_cert_sha256: Vec::new(),
             verify_peer_cert_by_name: Vec::new(),
             alpn: alpn.iter().map(|protocol| (*protocol).to_owned()).collect(),
+            spoof: Default::default(),
         })
     }
 
@@ -9946,6 +9973,7 @@ mod tests {
                     pinned_peer_cert_sha256: Vec::new(),
                     verify_peer_cert_by_name: Vec::new(),
                     alpn: Vec::new(),
+                    spoof: Default::default(),
                 }),
                 (None, true) => StreamSecurity::Reality(reality_settings()),
                 (None, false) => StreamSecurity::None,
@@ -9993,6 +10021,7 @@ mod tests {
                 pinned_peer_cert_sha256: Vec::new(),
                 verify_peer_cert_by_name: Vec::new(),
                 alpn: Vec::new(),
+                spoof: Default::default(),
             }),
             TargetAddr::Domain("dest.example.com".to_owned()),
         );
@@ -10173,6 +10202,7 @@ mod tests {
                     pinned_peer_cert_sha256: Vec::new(),
                     verify_peer_cert_by_name: Vec::new(),
                     alpn: Vec::new(),
+                    spoof: Default::default(),
                 }),
                 TargetAddr::Domain("dest.example.com".to_owned()),
                 "streamSettings.tlsSettings.serverName",
@@ -10186,6 +10216,7 @@ mod tests {
                     pinned_peer_cert_sha256: Vec::new(),
                     verify_peer_cert_by_name: Vec::new(),
                     alpn: Vec::new(),
+                    spoof: Default::default(),
                 }),
                 TargetAddr::Domain("例え.jp".to_owned()),
                 "settings.vnext[0].address",
@@ -10291,6 +10322,7 @@ mod tests {
                         pinned_peer_cert_sha256: Vec::new(),
                         verify_peer_cert_by_name: Vec::new(),
                         alpn: Vec::new(),
+                        spoof: Default::default(),
                     }),
                     TargetAddr::Domain("dest.example.com".to_owned()),
                 ),
@@ -11328,6 +11360,7 @@ mod tests {
                 verify_peer_cert_by_name: Vec::new(),
                 alpn: Vec::new(),
                 fingerprint: Some("chrome".to_owned()),
+                spoof: Default::default(),
             }),
             &TransportLayer::WebSocket(WebSocketConfig {
                 path: "/chat".to_owned(),
@@ -11442,6 +11475,7 @@ mod tests {
                 verify_peer_cert_by_name: Vec::new(),
                 alpn: Vec::new(),
                 fingerprint: Some("chrome".to_owned()),
+                spoof: Default::default(),
             }),
             &TransportLayer::Raw,
         )
@@ -11992,11 +12026,16 @@ mod socket_option_tests {
 
     impl xray_transport::SocketProtector for SocketTypes {
         fn protect(&self, socket: xray_transport::SocketHandle) -> io::Result<()> {
-            use std::os::fd::BorrowedFd;
-            // SAFETY: the socket stays open for this call.
-            let fd = unsafe { BorrowedFd::borrow_raw(socket.raw() as std::os::fd::RawFd) };
-            let kind = socket2::SockRef::from(&fd).r#type()?;
-            self.0.lock().unwrap().push(kind);
+            #[cfg(unix)]
+            {
+                use std::os::fd::BorrowedFd;
+                // SAFETY: the socket stays open for this call.
+                let fd = unsafe { BorrowedFd::borrow_raw(socket.raw() as std::os::fd::RawFd) };
+                let kind = socket2::SockRef::from(&fd).r#type()?;
+                self.0.lock().unwrap().push(kind);
+            }
+            #[cfg(not(unix))]
+            let _ = socket;
             Ok(())
         }
     }

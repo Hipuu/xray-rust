@@ -399,11 +399,16 @@ fn with_sockopt(sockopt: serde_json::Value, endpoint: &str) -> OutboundConfig {
 struct Families(std::sync::Mutex<Vec<socket2::Domain>>);
 impl xray_transport::SocketProtector for Families {
     fn protect(&self, socket: xray_transport::SocketHandle) -> std::io::Result<()> {
-        use std::os::fd::BorrowedFd;
-        // SAFETY: the socket stays open for this call.
-        let fd = unsafe { BorrowedFd::borrow_raw(socket.raw() as std::os::fd::RawFd) };
-        let domain = socket2::SockRef::from(&fd).local_addr()?.domain();
-        self.0.lock().unwrap().push(domain);
+        #[cfg(unix)]
+        {
+            use std::os::fd::BorrowedFd;
+            // SAFETY: the socket stays open for this call.
+            let fd = unsafe { BorrowedFd::borrow_raw(socket.raw() as std::os::fd::RawFd) };
+            let domain = socket2::SockRef::from(&fd).local_addr()?.domain();
+            self.0.lock().unwrap().push(domain);
+        }
+        #[cfg(not(unix))]
+        let _ = socket;
         Ok(())
     }
 }

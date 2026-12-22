@@ -1203,6 +1203,9 @@ pub struct FreedomFinalRule {
     /// The rule's `logLevel`. Only a block rule sets one; an allow rule keeps
     /// the default.
     pub log_level: FreedomRuleLogLevel,
+    /// `reply`: bytes written to the client before a blocked connection is
+    /// held (`http`: a fixed HTTP 403 response; `custom`: base64 data).
+    pub reply: Option<Vec<u8>>,
 }
 
 /// What a matching final rule does.
@@ -3046,6 +3049,25 @@ pub struct TlsSettings {
     pub allow_insecure: bool,
     /// `tlsSettings.alpn`, verbatim.
     pub alpn: Vec<String>,
+    /// Magic V2Ray fork TLS spoofing (`spoof`, `spoofMethod`, `spoofCount`,
+    /// `spoofTTL`): a fake ClientHello naming `spoof` is sent before the real
+    /// handshake.
+    pub spoof: TlsSpoof,
+}
+
+/// Magic V2Ray fork SNI spoofing settings from `tlsSettings`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct TlsSpoof {
+    /// SNI forged in the fake ClientHello; empty disables spoofing.
+    pub spoof: String,
+    /// Corrupt/drop method: wrong-sequence (empty default), wrong-checksum,
+    /// wrong-ack, wrong-md5, wrong-timestamp, low-ttl or decoy222.
+    pub method: String,
+    /// How many writes trigger an injection; 0 and 1 both mean a single shot.
+    pub count: i32,
+    /// IP TTL of the fake packet for low-ttl and decoy222; 0 measures/uses
+    /// the core default.
+    pub ttl: i32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

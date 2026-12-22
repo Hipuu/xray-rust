@@ -93,6 +93,12 @@ pub struct TlsConnector {
 pub(crate) struct PreparedTlsStream {
     client_config: Arc<rustls::ClientConfig>,
     server_name: ServerName<'static>,
+    /// Magic V2Ray fork SNI spoofing settings, wrapped around the carrier
+    /// before this handshake when enabled.
+    spoof: crate::TlsSpoofConfig,
+    /// The configured TLS server name text (`tlsSettings.serverName` or the
+    /// target domain), validated against `spoof` at dial time.
+    spoof_server_name: String,
 }
 
 impl std::fmt::Debug for TlsConnector {
@@ -306,6 +312,8 @@ impl TlsConnector {
                     verify_peer_cert_by_name,
                     alpn,
                     fingerprint,
+                    // Per-connection stream wrapper, not part of the rustls config.
+                    spoof: _,
                 } = config;
                 let key = ClientConfigKey {
                     allow_insecure: *allow_insecure,
@@ -354,6 +362,8 @@ impl TlsConnector {
         Ok(PreparedTlsStream {
             client_config: self.client_config_for_policy(config, alpn_policy)?,
             server_name: tls_server_name(config)?,
+            spoof: config.spoof.clone(),
+            spoof_server_name: config.server_name.clone(),
         })
     }
 
@@ -362,7 +372,14 @@ impl TlsConnector {
         stream: BoxedTransportStream,
         prepared: PreparedTlsStream,
     ) -> Result<BoxedTransportStream, TransportError> {
-        let stream = ClientTlsStream::connect(prepared.client_config, prepared.server_name, stream)
+        let PreparedTlsStream {
+            client_config,
+            server_name,
+            spoof,
+            spoof_server_name,
+        } = prepared;
+        let stream = crate::tls_spoof::wrap_with_spoof(stream, &spoof, &spoof_server_name)?;
+        let stream = ClientTlsStream::connect(client_config, server_name, stream)
             .await
             .map_err(TransportError::Tls)?;
 
@@ -377,7 +394,14 @@ impl TlsConnector {
         stream: BoxedTransportStream,
         prepared: PreparedTlsStream,
     ) -> Result<(BoxedTransportStream, Option<Vec<u8>>), TransportError> {
-        let stream = ClientTlsStream::connect(prepared.client_config, prepared.server_name, stream)
+        let PreparedTlsStream {
+            client_config,
+            server_name,
+            spoof,
+            spoof_server_name,
+        } = prepared;
+        let stream = crate::tls_spoof::wrap_with_spoof(stream, &spoof, &spoof_server_name)?;
+        let stream = ClientTlsStream::connect(client_config, server_name, stream)
             .await
             .map_err(TransportError::Tls)?;
         let alpn = stream.alpn_protocol().map(<[u8]>::to_vec);
@@ -429,14 +453,17 @@ impl TlsConnector {
         stream: BoxedTransportStream,
         prepared: PreparedTlsStream,
     ) -> Result<BoxedTransportStream, TransportError> {
-        let stream = ClientTlsStream::connect_record_aligned(
-            prepared.client_config,
-            prepared.server_name,
-            stream,
-            None,
-        )
-        .await
-        .map_err(TransportError::Tls)?;
+        let PreparedTlsStream {
+            client_config,
+            server_name,
+            spoof,
+            spoof_server_name,
+        } = prepared;
+        let stream = crate::tls_spoof::wrap_with_spoof(stream, &spoof, &spoof_server_name)?;
+        let stream =
+            ClientTlsStream::connect_record_aligned(client_config, server_name, stream, None)
+                .await
+                .map_err(TransportError::Tls)?;
 
         Ok(Box::new(PenetratingTlsStream::new(stream)))
     }
@@ -516,6 +543,8 @@ impl TlsConnector {
         let prepared = PreparedTlsStream {
             client_config: self.client_config_for_policy(config, alpn_policy)?,
             server_name,
+            spoof: config.spoof.clone(),
+            spoof_server_name: config.server_name.clone(),
         };
         self.connect_prepared_stream(stream, prepared).await
     }
@@ -1271,6 +1300,7 @@ mod http3_tests {
             verify_peer_cert_by_name: Vec::new(),
             alpn: alpn.iter().map(|value| (*value).to_owned()).collect(),
             fingerprint: fingerprint.map(str::to_owned),
+            spoof: Default::default(),
         }
     }
 

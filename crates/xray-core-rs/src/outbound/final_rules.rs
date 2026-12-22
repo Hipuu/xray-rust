@@ -79,26 +79,55 @@ pub(crate) fn block_delay(rule: &FreedomFinalRule) -> Duration {
     Duration::from_secs(rand::thread_rng().gen_range(min..=max).into())
 }
 
-/// A TCP connection a final rule blocked, standing in for the outbound
-/// stream. Writes are discarded. Reads end once the client half-closes, and
-/// fail when the block delay passes, which closes the whole connection as
-/// Xray-core interrupts both directions then.
+/// A TCP connection a rule blocked, standing in for the outbound stream.
+///
+/// A rule `reply` is written to the client first; one second after the last
+/// byte is handed over the connection closes, as Xray-core's freedom
+/// blackhole sleeps one second after writing the reply so it reaches the
+/// client before both directions are interrupted. Writes are discarded.
+/// Reads end once the client half-closes, and fail when the block delay
+/// passes, which closes the whole connection as Xray-core interrupts both
+/// directions then.
 pub(crate) struct BlockedStream {
-    delay: Pin<Box<Sleep>>,
+    delay: Duration,
+    reply: Vec<u8>,
+    reply_offset: usize,
+    /// Fires one second after the last reply byte was handed to the client.
+    reply_close: Option<Pin<Box<Sleep>>>,
+    /// Fires when the block delay passes; armed after the reply phase (or at
+    /// construction when the rule has no reply).
+    delay_sleep: Option<Pin<Box<Sleep>>>,
     client_done: bool,
     reader: Option<Waker>,
 }
 
 impl BlockedStream {
-    pub(crate) fn new(delay: Duration) -> Self {
+    pub(crate) fn new(delay: Duration, reply: Vec<u8>) -> Self {
+        let delay_sleep = if reply.is_empty() {
+            Some(Box::pin(tokio::time::sleep_until(deadline_after(delay))))
+        } else {
+            None
+        };
         Self {
-            delay: Box::pin(tokio::time::sleep_until(
-                Instant::now().checked_add(delay).unwrap_or_else(far_future),
-            )),
+            delay,
+            reply,
+            reply_offset: 0,
+            reply_close: None,
+            delay_sleep,
             client_done: false,
             reader: None,
         }
     }
+
+    fn arm_delay(&mut self) {
+        self.delay_sleep = Some(Box::pin(tokio::time::sleep_until(deadline_after(
+            self.delay,
+        ))));
+    }
+}
+
+fn deadline_after(after: Duration) -> Instant {
+    Instant::now().checked_add(after).unwrap_or_else(far_future)
 }
 
 /// tokio's own fallback for a deadline it cannot represent.
@@ -108,20 +137,43 @@ fn far_future() -> Instant {
 
 impl AsyncRead for BlockedStream {
     fn poll_read(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
-        _buf: &mut ReadBuf<'_>,
+        buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        if self.client_done {
+        let this = self.get_mut();
+        if this.client_done {
             return Poll::Ready(Ok(()));
         }
-        if self.delay.as_mut().poll(cx).is_ready() {
-            return Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::ConnectionAborted,
-                "blocked by a freedom final rule",
-            )));
+        if this.reply_offset < this.reply.len() {
+            let remaining = &this.reply[this.reply_offset..];
+            let take = remaining.len().min(buf.remaining());
+            buf.put_slice(&remaining[..take]);
+            this.reply_offset += take;
+            if this.reply_offset == this.reply.len() {
+                this.reply_close = Some(Box::pin(tokio::time::sleep_until(deadline_after(
+                    Duration::from_secs(1),
+                ))));
+            }
+            return Poll::Ready(Ok(()));
         }
-        self.reader = Some(cx.waker().clone());
+        if let Some(sleep) = this.reply_close.as_mut() {
+            if sleep.as_mut().poll(cx).is_pending() {
+                this.reader = Some(cx.waker().clone());
+                return Poll::Pending;
+            }
+            this.reply_close = None;
+            this.arm_delay();
+        }
+        if let Some(sleep) = this.delay_sleep.as_mut() {
+            if sleep.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    "blocked by a freedom firewall rule",
+                )));
+            }
+        }
+        this.reader = Some(cx.waker().clone());
         Poll::Pending
     }
 }

@@ -53,24 +53,116 @@ impl Parser<'_> {
         );
     }
 
-    pub(super) fn freedom_final_rules(
+    /// Freedom's firewall rules: Magic V2Ray fork's `firewall` list, with the
+    /// upstream `finalRules` list as its deprecated alias. As in Xray-core's
+    /// `FreedomConfig.Build`, `firewall` wins when both are present; `finalRules`
+    /// warns that it is deprecated.
+    pub(super) fn freedom_firewall_rules(
         &mut self,
         settings: &Value,
-        path: &str,
+        base: &str,
     ) -> Vec<FreedomFinalRule> {
-        let rules = match settings.get("finalRules") {
-            None | Some(Value::Null) => return Vec::new(),
+        let firewall = self.freedom_rule_list(settings, "firewall", &format!("{base}.firewall"));
+        if settings
+            .get("finalRules")
+            .is_some_and(|value| !value.is_null())
+        {
+            self.warning(
+                format!("{base}.finalRules"),
+                "freedom `finalRules` is deprecated; use `firewall`",
+            );
+        }
+        let final_rules =
+            self.freedom_rule_list(settings, "finalRules", &format!("{base}.finalRules"));
+        match firewall {
+            Some(rules) => rules,
+            None => final_rules.unwrap_or_default(),
+        }
+    }
+
+    fn freedom_rule_list(
+        &mut self,
+        settings: &Value,
+        key: &str,
+        path: &str,
+    ) -> Option<Vec<FreedomFinalRule>> {
+        let rules = match settings.get(key) {
+            None | Some(Value::Null) => return None,
             Some(Value::Array(rules)) => rules,
             Some(_) => {
-                self.error(path, "field `finalRules` must be an array");
-                return Vec::new();
+                self.error(path, format!("field `{key}` must be an array"));
+                return Some(Vec::new());
             }
         };
-        rules
-            .iter()
-            .enumerate()
-            .filter_map(|(index, rule)| self.freedom_final_rule(rule, &format!("{path}[{index}]")))
-            .collect()
+        Some(
+            rules
+                .iter()
+                .enumerate()
+                .filter_map(|(index, rule)| {
+                    self.freedom_final_rule(rule, &format!("{path}[{index}]"))
+                })
+                .collect(),
+        )
+    }
+
+    /// `reply`: what a block rule writes to the client before holding the
+    /// connection. Returns the bytes to write (empty for `none`/empty), with
+    /// the outer `None` marking a parse error.
+    fn freedom_reply(&mut self, raw: Option<&Value>, path: &str) -> Option<Option<Vec<u8>>> {
+        let reply = match raw {
+            None | Some(Value::Null) => return Some(None),
+            Some(Value::Object(_)) => raw.unwrap(),
+            Some(_) => {
+                self.error(path, "field `reply` must be an object");
+                return None;
+            }
+        };
+        self.reject_unknown_fields(reply, path, &surface::FREEDOM_REPLY);
+        let kind = match reply.get("type") {
+            None | Some(Value::Null) => "",
+            Some(Value::String(kind)) => kind.as_str(),
+            Some(_) => {
+                self.error(
+                    format!("{path}.type"),
+                    "field `type` must be a string or null",
+                );
+                return None;
+            }
+        };
+        let custom = match reply.get("customResponseData") {
+            None | Some(Value::Null) => "",
+            Some(Value::String(data)) => data.as_str(),
+            Some(_) => {
+                self.error(
+                    format!("{path}.customResponseData"),
+                    "field `customResponseData` must be a string or null",
+                );
+                return None;
+            }
+        };
+        match kind.to_ascii_lowercase().as_str() {
+            "" | "none" => Some(None),
+            "http" => Some(Some(
+                b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nCache-Control: max-age=3600, public\r\nConnection: close\r\n\r\n".to_vec(),
+            )),
+            "custom" => {
+                use base64::Engine as _;
+                match base64::engine::general_purpose::STANDARD.decode(custom) {
+                    Ok(bytes) => Some(Some(bytes)),
+                    Err(error) => {
+                        self.error(
+                            format!("{path}.customResponseData"),
+                            format!("failed to decode custom reply data: {error}"),
+                        );
+                        None
+                    }
+                }
+            }
+            other => {
+                self.error(path, format!("unknown firewall reply: {other}"));
+                None
+            }
+        }
     }
 
     fn freedom_final_rule(&mut self, rule: &Value, path: &str) -> Option<FreedomFinalRule> {
@@ -116,11 +208,15 @@ impl Parser<'_> {
         let deprecated = self.block_delay(rule.get("blockDelay"), &deprecated_path);
         let log_level_path = format!("{path}.logLevel");
         let log_level = self.final_rule_log_level(rule.get("logLevel"), &log_level_path);
-        let (action, delay, deprecated, log_level) = (action?, delay?, deprecated?, log_level?);
+        let reply_path = format!("{path}.reply");
+        let reply = self.freedom_reply(rule.get("reply"), &reply_path);
+        let (action, delay, deprecated, log_level, reply) =
+            (action?, delay?, deprecated?, log_level?, reply?);
 
         // Xray-core's `FreedomFinalRuleConfig.Build`: `blockDelay` warns and
-        // takes the place of `delay`; an allow rule then refuses a delay and
-        // any nonempty `logLevel`, before the level's value is looked at.
+        // takes the place of `delay`; an allow rule then refuses a delay, any
+        // nonempty `logLevel` and a `reply`, before the level's value is
+        // looked at.
         let (block_delay, delay_path) = match deprecated {
             Some(deprecated) => {
                 self.warning(
@@ -140,7 +236,14 @@ impl Parser<'_> {
             if let Some(refused) = refused {
                 self.error(
                     refused,
-                    "delay and logLevel are only supported for block final rules",
+                    "delay, logLevel and reply are only supported for block rules",
+                );
+                return None;
+            }
+            if reply.is_some() {
+                self.error(
+                    reply_path,
+                    "delay, logLevel and reply are only supported for block rules",
                 );
                 return None;
             }
@@ -166,6 +269,7 @@ impl Parser<'_> {
             ip_matchers: ip_matchers?,
             block_delay,
             log_level,
+            reply,
         })
     }
 

@@ -582,6 +582,7 @@ async fn ip_on_demand_checks_origin_conditions_in_xray_core_order() {
         source,
         local: None,
         user,
+        process: None,
     };
     // Only the second rule looks the name up, and its source then misses.
     assert_eq!(

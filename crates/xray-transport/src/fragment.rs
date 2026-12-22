@@ -592,6 +592,10 @@ impl TransportStream for FragmentStream {
     fn release_record_alignment(&mut self) {
         self.inner.release_record_alignment();
     }
+    #[cfg(unix)]
+    fn tcp_socket_info(&self) -> Option<crate::TcpSocketInfo> {
+        self.inner.tcp_socket_info()
+    }
     fn poll_read_direct(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,

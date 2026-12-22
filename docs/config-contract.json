@@ -749,6 +749,7 @@
         "redirect",
         "userLevel",
         "proxyProtocol",
+        "firewall",
         "finalRules",
         "ipsBlocked",
         "noises",
@@ -769,7 +770,7 @@
       "notes": "type is rand, str, hex or base64, case-sensitively. packet is trimmed, and gives at most 4096 bytes: a length or range of random bytes for rand; the text itself for str; hex digits; or base64 in either alphabet, padding optional. delay is milliseconds, a number or range up to 1000. applyTo is ip (or all, or empty), ipv4 or ipv6, ignoring case."
     },
     {
-      "context": "$.outbounds[].settings.finalRules[] (freedom)",
+      "context": "$.outbounds[].settings.firewall[] / finalRules[] (freedom)",
       "fields": [
         "action",
         "network",
@@ -777,10 +778,20 @@
         "ip",
         "delay",
         "logLevel",
-        "blockDelay"
+        "blockDelay",
+        "reply"
       ],
       "id": "FREEDOM_FINAL_RULE",
-      "notes": "action is allow or block, case-insensitive. network is a comma-separated string or array; names other than tcp and udp match nothing, and absent or empty matches every network. port and ip read as in routing rules, and ip may also be a comma-separated string. delay is seconds, an integer or min-max, defaulting to 30-90; blockDelay is its deprecated name, warned about, and wins over delay. logLevel is none, debug, info (the default), warning or error, case-insensitive, and is checked but writes no log here. delay, blockDelay and a nonempty logLevel belong to block rules only."
+      "notes": "action is allow or block, case-insensitive. network is a comma-separated string or array; names other than tcp and udp match nothing, and absent or empty matches every network. port and ip read as in routing rules, and ip may also be a comma-separated string. delay is seconds, an integer or min-max, defaulting to 30-90; blockDelay is its deprecated name, warned about, and wins over delay. logLevel is none, debug, info (the default), warning or error, case-insensitive, and is checked but writes no log here. reply is what a block rule writes to the client before holding: type none/empty, http (a fixed HTTP 403 response) or custom with base64 customResponseData. delay, blockDelay, logLevel and reply belong to block rules only. firewall is the current list; finalRules is its deprecated alias and firewall wins when both are set."
+    },
+    {
+      "context": "$.outbounds[].settings.firewall[].reply (freedom)",
+      "fields": [
+        "type",
+        "customResponseData"
+      ],
+      "id": "FREEDOM_REPLY",
+      "notes": "type is none (or empty), http or custom, ignoring case; customResponseData is standard base64 and is only used by custom."
     },
     {
       "context": "streamSettings.finalmask.tcp[]",
@@ -1530,7 +1541,11 @@
         "disableSystemRoot",
         "useSystemCA",
         "show",
-        "echConfigList"
+        "echConfigList",
+        "spoof",
+        "spoofMethod",
+        "spoofCount",
+        "spoofTTL"
       ],
       "id": "TLS",
       "notes": "allowInsecure=true is rejected. minVersion, maxVersion, cipherSuites and curvePreferences are type-checked and ignored with a warning: a uTLS fingerprint's hello decides them, as in Xray-core. With fingerprint unsafe, where Xray-core applies them and rustls would not, a nonempty one is refused. useSystemCA and show are ignored with a warning. echConfigList is refused unless empty or null: there is no ECH, and connecting without it would send serverName in the clear, where Xray-core fails the connection. disableSystemRoot true is ignored with a warning beside pinnedPeerCertSha256 and refused without it. fromMitm is unsupported. Fingerprints, certificate pins and name constraints use parser validation. enableSessionResumption is a boolean with no effect on a uTLS-shaped handshake, which never resumes here or in Xray-core; with fingerprint unsafe, and on QUIC, rustls resumes sessions whatever its value."

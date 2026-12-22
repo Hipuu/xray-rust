@@ -1544,7 +1544,7 @@ impl Parser<'_> {
                 .unwrap_or_default(),
             proxy_protocol: self
                 .freedom_proxy_protocol(settings, &format!("{settings_path}.proxyProtocol")),
-            final_rules: self.freedom_final_rules(settings, &format!("{settings_path}.finalRules")),
+            final_rules: self.freedom_firewall_rules(settings, &settings_path),
             noises: self.freedom_noises(settings, &settings_path),
         }
     }

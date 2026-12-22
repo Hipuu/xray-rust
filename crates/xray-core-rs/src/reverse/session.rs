@@ -231,9 +231,10 @@ async fn serve_tcp(
     let opened = match refusal {
         None => None,
         Some(Err(error)) => Some(Ok(Err(error))),
-        Some(Ok(Some(delay))) => Some(Ok(Ok(
-            Box::new(final_rules::BlockedStream::new(delay)) as BoxedTransportStream
-        ))),
+        Some(Ok(Some(delay))) => Some(Ok(Ok(Box::new(final_rules::BlockedStream::new(
+            delay,
+            Vec::new(),
+        )) as BoxedTransportStream))),
         Some(Ok(None)) => tokio::select! {
             result = tokio::time::timeout(
                 open_timeout,

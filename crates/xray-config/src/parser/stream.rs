@@ -1,6 +1,6 @@
 //! Transport selection, carrier settings and TLS/REALITY security.
 use super::*;
-use crate::{KcpSettings, RawHttpHeader};
+use crate::{KcpSettings, RawHttpHeader, TlsSpoof};
 
 impl Parser<'_> {
     pub(super) fn parse_stream_settings(
@@ -1674,6 +1674,30 @@ impl Parser<'_> {
             })
             .unwrap_or_default();
 
+        // Magic V2Ray fork: SNI spoofing fields. Types are validated in
+        // `validate_tls_settings`; invalid values fall back to the zero value
+        // here, which disables spoofing.
+        let spoof = TlsSpoof {
+            spoof: tls_settings
+                .and_then(|settings| self.string_at(settings, "spoof"))
+                .unwrap_or_default()
+                .to_owned(),
+            method: tls_settings
+                .and_then(|settings| self.string_at(settings, "spoofMethod"))
+                .unwrap_or_default()
+                .to_owned(),
+            count: tls_settings
+                .and_then(|settings| settings.get("spoofCount"))
+                .and_then(Value::as_i64)
+                .and_then(|value| i32::try_from(value).ok())
+                .unwrap_or(0),
+            ttl: tls_settings
+                .and_then(|settings| settings.get("spoofTTL"))
+                .and_then(Value::as_i64)
+                .and_then(|value| i32::try_from(value).ok())
+                .unwrap_or(0),
+        };
+
         TlsSettings {
             server_name: tls_settings
                 .and_then(|settings| self.string_at(settings, "serverName"))
@@ -1683,6 +1707,7 @@ impl Parser<'_> {
             verify_peer_cert_by_name,
             allow_insecure,
             alpn,
+            spoof,
         }
     }
 
@@ -1744,6 +1769,35 @@ impl Parser<'_> {
                 format!("{settings_path}.fingerprint"),
                 "tls fingerprint must be a string",
             );
+        }
+
+        // Magic V2Ray fork SNI spoofing fields, read as Go's JSON decoder reads
+        // them into strings and int32s: null leaves the zero value, other
+        // wrong types fail.
+        for key in ["spoof", "spoofMethod"] {
+            if settings
+                .get(key)
+                .is_some_and(|value| !value.is_string() && !value.is_null())
+            {
+                self.error(
+                    format!("{settings_path}.{key}"),
+                    format!("field `{key}` must be a string or null"),
+                );
+            }
+        }
+        for key in ["spoofCount", "spoofTTL"] {
+            if settings.get(key).is_some_and(|value| {
+                !value.is_null()
+                    && value
+                        .as_i64()
+                        .and_then(|number| i32::try_from(number).ok())
+                        .is_none()
+            }) {
+                self.error(
+                    format!("{settings_path}.{key}"),
+                    format!("field `{key}` must fit in i32 or be null"),
+                );
+            }
         }
 
         // Go reads a bool and, with a uTLS fingerprint, never hands its session

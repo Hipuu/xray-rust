@@ -297,6 +297,7 @@ impl MasqueOutbound {
                     verify_peer_cert_by_name: tls.verify_peer_cert_by_name.clone(),
                     alpn: vec!["h3".into()],
                     fingerprint: None,
+                    spoof: Default::default(),
                 },
                 quic: Box::new(quic),
                 warp,

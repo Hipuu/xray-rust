@@ -305,7 +305,7 @@
                     {
                       "regexp": false,
                       "match": "direct",
-                      "value": 1.0
+                      "value": 1
                     }
                   ]
                 }
@@ -6064,6 +6064,28 @@
       "base": "burst-observatory",
       "set": {
         "/burstObservatory/pingConfig/interval": "2s"
+      }
+    },
+    {
+      "name": "freedom-firewall-reply",
+      "base": "freedom-domain-strategy",
+      "set": {
+        "/outbounds/0/settings": {
+          "firewall": [
+            {
+              "action": "block",
+              "reply": {
+                "type": "custom",
+                "customResponseData": "aGk="
+              }
+            }
+          ]
+        }
+      },
+      "accepted": true,
+      "objects": {
+        "FREEDOM_FINAL_RULE": "/outbounds/0/settings/firewall/0",
+        "FREEDOM_REPLY": "/outbounds/0/settings/firewall/0/reply"
       }
     }
   ]
