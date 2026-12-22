@@ -412,8 +412,15 @@ fn open_file_beneath(root: &Path, requested: &Path) -> io::Result<File> {
 
     let root = CString::new(root.as_os_str().as_bytes())
         .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "geodata root contains NUL"))?;
-    let root_flags =
-        libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_DIRECTORY;
+    // The configured asset directory itself may be a symlink (or reached
+    // through one), exactly as Go's `os.Open` resolves it in Xray-core. Magic
+    // V2Ray's helper hands xray an inherited directory fd as
+    // `/proc/self/fd/<n>`, which is a symlink, and the unprivileged engine
+    // cannot traverse `/data/adb` by name after the privilege drop. Follow
+    // links on the root only; every component *inside* the root is still
+    // opened with `O_NOFOLLOW` below, so a link placed in the asset directory
+    // cannot escape it.
+    let root_flags = libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NONBLOCK | libc::O_DIRECTORY;
     // SAFETY: `root` is a live NUL-terminated path and the flags request a
     // read-only directory descriptor. The returned fd is uniquely owned.
     let root_fd = unsafe { libc::open(root.as_ptr(), root_flags) };
@@ -1613,6 +1620,79 @@ mod tests {
         let error = loader.open_file("escaped.dat").unwrap_err();
 
         assert!(matches!(error, GeodataError::InvalidPath { .. }));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn geodata_loader_follows_symlinks_in_asset_root_only() {
+        #[cfg(unix)]
+        fn make_dir_link(target: &std::path::Path, link: &std::path::Path) -> io::Result<()> {
+            std::os::unix::fs::symlink(target, link)
+        }
+        #[cfg(unix)]
+        fn make_file_link(target: &std::path::Path, link: &std::path::Path) -> io::Result<()> {
+            std::os::unix::fs::symlink(target, link)
+        }
+        #[cfg(windows)]
+        fn make_dir_link(target: &std::path::Path, link: &std::path::Path) -> io::Result<()> {
+            std::os::windows::fs::symlink_dir(target, link)
+        }
+        #[cfg(windows)]
+        fn make_file_link(target: &std::path::Path, link: &std::path::Path) -> io::Result<()> {
+            std::os::windows::fs::symlink_file(target, link)
+        }
+
+        // Magic V2Ray's fork receives the helper's asset directory as an
+        // inherited fd (`/proc/self/fd/<n>`); Android's `/data/adb` mounts
+        // also routinely sit behind symlinks. Those roots must resolve.
+        let root = unique_temp_dir("symlink-root");
+        let real_dir = root.join("real-assets");
+        fs::create_dir(&real_dir).unwrap();
+        fs::write(real_dir.join("geoip.dat"), [0_u8]).unwrap();
+        if make_dir_link(&real_dir, &root.join("asset-link")).is_err() {
+            // Creating symlinks needs a privilege this host does not grant
+            // (Windows without developer mode / admin): nothing to check.
+            fs::remove_dir_all(root).unwrap();
+            return;
+        }
+
+        // Both a symlinked root and a symlinked ancestor of the root.
+        let via_link = GeodataLoader::from_dirs(vec![root.join("asset-link")]);
+        assert_eq!(
+            via_link.open_file("geoip.dat").unwrap().1,
+            root.join("asset-link").join("geoip.dat")
+        );
+        // Hold the directory fd open while resolving through `/proc/self/fd`.
+        #[cfg(target_os = "linux")]
+        {
+            let dir_fd = fs::File::open(&real_dir).unwrap();
+            let fd_loader = GeodataLoader::from_dirs(vec![PathBuf::from(format!(
+                "/proc/self/fd/{}",
+                std::os::fd::AsRawFd::as_raw_fd(&dir_fd)
+            ))]);
+            assert!(fd_loader.open_file("geoip.dat").is_ok());
+        }
+
+        // But a symlink *inside* the root still may not escape it.
+        let outside = root.join("outside.dat");
+        fs::write(&outside, [0_u8]).unwrap();
+        if make_file_link(&outside, &real_dir.join("escaped.dat")).is_ok() {
+            let inside = GeodataLoader::from_dirs(vec![root.join("asset-link")]);
+            let error = inside.open_file("escaped.dat").unwrap_err();
+            #[cfg(unix)]
+            assert!(matches!(error, GeodataError::InvalidPath { .. }));
+            #[cfg(not(unix))]
+            assert!(matches!(
+                error,
+                GeodataError::InvalidPath { .. } | GeodataError::Read { .. }
+            ));
+        }
+
+        // And a missing file still reports not-found, falling through.
+        let error = via_link.open_file("missing.dat").unwrap_err();
+        assert!(matches!(error, GeodataError::FileNotFound { .. }));
+
         fs::remove_dir_all(root).unwrap();
     }
 
