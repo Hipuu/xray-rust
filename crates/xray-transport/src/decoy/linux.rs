@@ -514,6 +514,28 @@ fn undo_drop(fd: RawFd, undo: &Undo) -> io::Result<()> {
 
 static DECOY_NO_MEMFD: AtomicBool = AtomicBool::new(false);
 
+/// `memfd_create`: not in Android's libc (the syscall wrapper was added
+/// with API 30), so call the kernel syscall as `unix.MemfdCreate` does.
+unsafe fn memfd_create(name: *const libc::c_char, flags: libc::c_uint) -> libc::c_int {
+    #[cfg(target_os = "linux")]
+    {
+        libc::syscall(libc::SYS_memfd_create, name, flags) as libc::c_int
+    }
+    #[cfg(target_os = "android")]
+    {
+        let nr: libc::c_long = if cfg!(target_arch = "x86_64") {
+            319 // __NR_memfd_create
+        } else if cfg!(target_arch = "x86") {
+            356
+        } else if cfg!(target_arch = "arm") {
+            385
+        } else {
+            279 // arm64 and the asm-generic table
+        };
+        libc::syscall(nr, name, flags) as libc::c_int
+    }
+}
+
 struct DecoyBuffer {
     mem: *mut u8,
     len: usize,
@@ -545,7 +567,7 @@ impl DecoyBuffer {
         let mut pipe: [RawFd; 2] = [-1, -1];
         if !DECOY_NO_MEMFD.load(Ordering::Relaxed) {
             if let Ok(name) = CString::new("xray-decoy") {
-                let fd = unsafe { libc::memfd_create(name.as_ptr(), 1) };
+                let fd = unsafe { memfd_create(name.as_ptr(), 1) };
                 if fd >= 0 {
                     memfd = fd;
                 } else {
