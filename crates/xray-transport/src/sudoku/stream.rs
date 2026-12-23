@@ -137,6 +137,13 @@ impl TransportStream for SudokuStream {
         self.inner.release_record_alignment();
     }
 
+    /// The Go fork's sudoku `RawConn()`: TLS spoofing injects its fake on
+    /// the raw socket below the mask while the real bytes keep the mask.
+    #[cfg(any(unix, windows))]
+    fn tcp_socket_info(&self) -> Option<crate::TcpSocketInfo> {
+        self.inner.tcp_socket_info()
+    }
+
     fn poll_read_direct(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,

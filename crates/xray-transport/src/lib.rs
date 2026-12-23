@@ -19,6 +19,7 @@ mod chrome_parrot;
 #[cfg(target_os = "macos")]
 mod connected_quic;
 
+mod decoy;
 mod dialer;
 mod fragment;
 pub use fragment::{FragmentPackets, TcpFragmentConfig};
@@ -63,6 +64,8 @@ mod tls_stream;
 mod utls_profiles;
 mod utls_shaping;
 mod utls_tls;
+#[cfg(windows)]
+mod windivert;
 
 pub use dialer::TransportDialer;
 pub use dns::{
@@ -152,10 +155,13 @@ pub struct TlsSpoofConfig {
 /// The TCP socket under a transport stream, used by Magic V2Ray fork TLS
 /// spoofing (`tls_spoof`) to read sequence numbers and open the raw socket
 /// against the same flow.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[derive(Clone, Copy, Debug)]
 pub struct TcpSocketInfo {
+    #[cfg(unix)]
     pub fd: std::os::fd::RawFd,
+    #[cfg(windows)]
+    pub socket: usize,
     pub local: SocketAddr,
     pub remote: SocketAddr,
 }
@@ -300,8 +306,15 @@ pub trait TransportStream: AsyncRead + AsyncWrite + Send + Unpin {
 
     /// The TCP socket under this stream when the stream is a bare socket or
     /// masks over one. TLS spoofing uses it for the raw-socket injection.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn tcp_socket_info(&self) -> Option<TcpSocketInfo> {
+        None
+    }
+
+    /// The TCP socket when this stream is the bare socket itself, not a mask
+    /// over one. The Go fork's decoy222 requires the connection itself.
+    #[cfg(any(unix, windows))]
+    fn bare_tcp_socket_info(&self) -> Option<TcpSocketInfo> {
         None
     }
 
@@ -349,13 +362,28 @@ impl TransportStream for TcpStream {
         (Box::new(read), Box::new(write))
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn tcp_socket_info(&self) -> Option<TcpSocketInfo> {
-        Some(TcpSocketInfo {
-            fd: self.as_raw_fd(),
-            local: self.local_addr().ok()?,
-            remote: self.peer_addr().ok()?,
-        })
+        {
+            #[cfg(unix)]
+            let raw = TcpSocketInfo {
+                fd: self.as_raw_fd(),
+                local: self.local_addr().ok()?,
+                remote: self.peer_addr().ok()?,
+            };
+            #[cfg(windows)]
+            let raw = TcpSocketInfo {
+                socket: self.as_raw_socket() as usize,
+                local: self.local_addr().ok()?,
+                remote: self.peer_addr().ok()?,
+            };
+            Some(raw)
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    fn bare_tcp_socket_info(&self) -> Option<TcpSocketInfo> {
+        self.tcp_socket_info()
     }
 
     #[cfg(target_os = "linux")]
@@ -431,6 +459,11 @@ pub struct SocketHandle {
 impl SocketHandle {
     pub fn raw(self) -> i64 {
         self.raw
+    }
+
+    /// A socket descriptor/handle the caller owns and keeps open.
+    pub(crate) fn from_raw(raw: i64) -> Self {
+        Self { raw }
     }
 
     #[cfg(unix)]

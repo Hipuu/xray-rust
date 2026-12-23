@@ -378,7 +378,12 @@ impl TlsConnector {
             spoof,
             spoof_server_name,
         } = prepared;
-        let stream = crate::tls_spoof::wrap_with_spoof(stream, &spoof, &spoof_server_name)?;
+        let stream = crate::tls_spoof::wrap_with_spoof(
+            stream,
+            &spoof,
+            &spoof_server_name,
+            self.socket_protector.clone(),
+        )?;
         let stream = ClientTlsStream::connect(client_config, server_name, stream)
             .await
             .map_err(TransportError::Tls)?;
@@ -400,7 +405,12 @@ impl TlsConnector {
             spoof,
             spoof_server_name,
         } = prepared;
-        let stream = crate::tls_spoof::wrap_with_spoof(stream, &spoof, &spoof_server_name)?;
+        let stream = crate::tls_spoof::wrap_with_spoof(
+            stream,
+            &spoof,
+            &spoof_server_name,
+            self.socket_protector.clone(),
+        )?;
         let stream = ClientTlsStream::connect(client_config, server_name, stream)
             .await
             .map_err(TransportError::Tls)?;
@@ -459,7 +469,12 @@ impl TlsConnector {
             spoof,
             spoof_server_name,
         } = prepared;
-        let stream = crate::tls_spoof::wrap_with_spoof(stream, &spoof, &spoof_server_name)?;
+        let stream = crate::tls_spoof::wrap_with_spoof(
+            stream,
+            &spoof,
+            &spoof_server_name,
+            self.socket_protector.clone(),
+        )?;
         let stream =
             ClientTlsStream::connect_record_aligned(client_config, server_name, stream, None)
                 .await
