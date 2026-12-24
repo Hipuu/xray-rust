@@ -76,6 +76,8 @@ pub(crate) async fn forward_plain_request(
         protocol: Some(protocol),
         attributes: Some(&attributes),
         process: None,
+        process_path: None,
+        process_is_self: false,
     };
     let selected = context
         .router

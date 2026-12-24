@@ -181,6 +181,7 @@ pub(crate) async fn serve_http_proxy_connection(
                 policy,
                 runtime_logger,
                 connection_registry,
+                None,
             )
             .await;
             return;

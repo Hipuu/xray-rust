@@ -425,12 +425,8 @@ impl RoutedDnsQueryTransport {
         metadata: DnsQueryMetadata<'_>,
         query: &[u8],
     ) -> io::Result<Vec<u8>> {
-        if metadata.dispatch == DnsQueryDispatch::Local {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "local DNS over TLS is not supported",
-            ));
-        }
+        // A local dispatch (`tls+local://`) opens a direct TCP stream below,
+        // as `exchange_tcp` does for `tcp+local://`.
         let stream = self.open_tcp_stream(server, metadata).await?;
         let tls_connector = self.tls_connector.as_deref().map_err(|message| {
             io::Error::other(format!("DNS TLS connector unavailable: {message}"))

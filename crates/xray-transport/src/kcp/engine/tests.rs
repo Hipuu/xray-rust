@@ -136,6 +136,31 @@ fn segments_out_of_order_wait_for_the_gap() {
     assert_eq!(read_all(&mut server).unwrap().len(), 2000);
 }
 
+/// Xray's `TestConnectionEmptySegment` (9729c7bb): an empty data segment
+/// advances the receive sequence without adding payload, so it must not leave
+/// an empty buffer that later reads treat as the end of the stream.
+#[test]
+fn an_empty_data_segment_is_skipped() {
+    let (mut client, mut server) = pair();
+    let segments = ["abc", "", "d"]
+        .iter()
+        .enumerate()
+        .map(|(number, payload)| {
+            Segment::Data(DataSegment {
+                conv: 7,
+                option: 0,
+                timestamp: 0,
+                number: number as u32,
+                sending_next: 0,
+                payload: payload.as_bytes().to_vec(),
+            })
+        })
+        .collect();
+    server.input(segments, 0);
+    assert_eq!(read_all(&mut server), Some(b"abcd".to_vec()));
+    let _ = &mut client;
+}
+
 #[test]
 fn a_lost_segment_is_resent_after_the_rto() {
     let (mut client, mut server) = pair();

@@ -133,6 +133,8 @@ async fn serve_tcp(
         protocol: protocol.map(crate::sniffing::SniffedProtocol::name),
         attributes: attributes.as_ref(),
         process: None,
+        process_path: None,
+        process_is_self: false,
     };
     let selected = match context
         .router

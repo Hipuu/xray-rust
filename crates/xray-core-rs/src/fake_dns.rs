@@ -129,7 +129,10 @@ impl FakeIpMapper {
         // actually allocatable here after network/broadcast/reserved exclusions.
         let max_mappings = if u64::from(config.pool_size) <= available_addresses {
             config.pool_size
-        } else if address_count > 2 && u64::from(config.pool_size) <= address_count - 1 {
+        } else if address_count > 2
+            && available_addresses > 0
+            && u64::from(config.pool_size) < address_count
+        {
             u32::try_from(available_addresses).ok()?
         } else {
             return None;
@@ -261,12 +264,7 @@ impl FakeIpMapper {
             let domain: Arc<str> = Arc::from(domain);
             // The fork logs every new mapping to the inherited map file
             // (fakedns/persist.go `mapStore.append`).
-            super::fake_dns_persist::append_mapping(
-                self.network_base,
-                self.prefix(),
-                &domain,
-                ip,
-            );
+            super::fake_dns_persist::append_mapping(self.network_base, self.prefix(), &domain, ip);
             self.insert_mapping(slot, domain, ip, reusable_after)?;
             return Some(ip);
         }

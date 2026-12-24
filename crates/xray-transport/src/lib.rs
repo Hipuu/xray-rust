@@ -28,6 +28,7 @@ mod dns_pool;
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
 pub mod fuzzing;
+mod gateway_hosts;
 mod happy_eyeballs;
 pub mod header_custom;
 pub mod hysteria;

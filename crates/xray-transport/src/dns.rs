@@ -938,6 +938,9 @@ pub enum NameServerTransport {
     TcpLocal,
     /// Start immediately with routed DNS over TLS.
     TlsRouted,
+    /// Start immediately with local DNS over TLS, bypassing configured
+    /// routing (the fork's `tls+local://`).
+    TlsLocal,
     /// Start immediately with routed DNS over HTTPS.
     HttpsRouted,
     /// Start immediately with local DNS over HTTPS.
@@ -1555,6 +1558,7 @@ impl CompiledNameServerPolicies {
                     // addresses only.
                     NameServerTransport::System
                     | NameServerTransport::TlsRouted
+                    | NameServerTransport::TlsLocal
                     | NameServerTransport::HttpsRouted
                     | NameServerTransport::HttpsLocal => return None,
                 };
@@ -2243,6 +2247,10 @@ impl ConfiguredDnsResolver {
                 DnsQueryTransportKind::Tls,
                 DnsQueryMetadata::new(name_server.tag.as_deref()),
             ),
+            NameServerTransport::TlsLocal => (
+                DnsQueryTransportKind::Tls,
+                DnsQueryMetadata::local(name_server.tag.as_deref()),
+            ),
             NameServerTransport::HttpsRouted => (
                 DnsQueryTransportKind::Https,
                 DnsQueryMetadata::new(name_server.tag.as_deref()).with_https_path(
@@ -2461,6 +2469,18 @@ impl ConfiguredDnsResolver {
                 }
             }
 
+            // Built-in host: the device's own addresses, read at query time.
+            // A `hosts` entry of the same name was handled above and wins.
+            if crate::gateway_hosts::is_gateway_host_name(&current_domain) {
+                return resolve_gateway_configured(
+                    current_domain,
+                    port,
+                    query_strategy,
+                    ttl_cap,
+                    crate::gateway_hosts::gateway_host_ips(),
+                );
+            }
+
             let started_at = Instant::now();
             let server_plan = self.name_servers.select_indices_for(
                 &current_domain,
@@ -2567,6 +2587,37 @@ fn cap_lookup_ttl(lookup: DnsLookup, ttl_cap: Option<Duration>) -> DnsLookup {
 
 fn age_ttl_cap(ttl_cap: Option<Duration>, elapsed: Duration) -> Option<Duration> {
     ttl_cap.map(|ttl| ttl.saturating_sub(elapsed))
+}
+
+/// Builds a lookup result for the built-in gateway host (`lookupGatewayHost`
+/// in Go): addresses of the requested families, TTL 10 s, NoData when the
+/// device has no usable address of that family and a server error when the
+/// listing itself failed.
+fn resolve_gateway_configured(
+    domain: String,
+    port: u16,
+    query_strategy: DnsQueryStrategy,
+    ttl_cap: Option<Duration>,
+    raw: io::Result<Vec<IpAddr>>,
+) -> ConfiguredLookupResult {
+    let raw = match raw {
+        Ok(ips) => ips,
+        Err(_) => return ConfiguredLookupResult::Unavailable { domain },
+    };
+    let ips: Vec<IpAddr> = raw
+        .into_iter()
+        .filter(|ip| query_strategy.accepts(*ip))
+        .collect();
+    if ips.is_empty() {
+        return ConfiguredLookupResult::Negative {
+            domain,
+            negative: ConfiguredDnsNegative::NoData,
+        };
+    }
+    ConfiguredLookupResult::Resolved(cap_lookup_ttl(
+        DnsLookup::from_ips(ips, port, Some(DNS_STATIC_HOST_TTL)),
+        ttl_cap,
+    ))
 }
 
 fn merge_configured_family_results<const N: usize>(
@@ -3779,9 +3830,10 @@ mod tests {
     use super::{
         build_dns_query_with_id, edns_opt_record, exchange_direct_https_candidates,
         exchange_direct_tls_candidates, exchange_dns_https_h2, exchange_dns_quic_candidates,
-        parse_dns_response, query_udp_dns_server, select_name_server_indices, CachingDnsResolver,
-        CompiledNameServerPolicies, ConfiguredDnsAddresses, ConfiguredDnsAnswer,
-        ConfiguredDnsResolver, DnsConnectionPools, DnsHostTarget, DnsLookup, DnsQueryDispatch,
+        normalize_dns_name, parse_dns_response, query_udp_dns_server, resolve_gateway_configured,
+        select_name_server_indices, CachingDnsResolver, CompiledNameServerPolicies,
+        ConfiguredDnsAddresses, ConfiguredDnsAnswer, ConfiguredDnsNegative, ConfiguredDnsResolver,
+        ConfiguredLookupResult, DnsConnectionPools, DnsHostTarget, DnsLookup, DnsQueryDispatch,
         DnsQueryMetadata, DnsQueryStrategy, DnsQueryTransport, DnsQueryTransportKind,
         DnsRecordType, DnsResolver, NameServer, NameServerPolicy, NameServerTransport,
         SystemRouteDnsResolver, DNS_CACHE_MAX_ENTRIES,
@@ -9289,5 +9341,127 @@ mod tests {
         response.extend_from_slice(&0_u16.to_be_bytes());
         response.extend_from_slice(&query[12..]);
         response
+    }
+
+    #[test]
+    fn gateway_host_lookup_filters_families_and_uses_host_ttl() {
+        let domain = "gateway.magicv2ray.huskydg.internal".to_owned();
+        let raw = vec![
+            "192.168.43.1".parse::<IpAddr>().unwrap(),
+            "2001:db8::1".parse::<IpAddr>().unwrap(),
+        ];
+        let both = resolve_gateway_configured(
+            domain.clone(),
+            443,
+            DnsQueryStrategy::UseIp,
+            None,
+            Ok(raw.clone()),
+        );
+        match both {
+            ConfiguredLookupResult::Resolved(lookup) => {
+                assert_eq!(
+                    lookup.socket_addrs(),
+                    [
+                        SocketAddr::from(([192, 168, 43, 1], 443)),
+                        "[2001:db8::1]:443".parse::<SocketAddr>().unwrap(),
+                    ]
+                );
+                let ttl = lookup.ttl().unwrap();
+                assert!(ttl <= Duration::from_secs(10) && ttl > Duration::from_secs(9));
+            }
+            _ => panic!("expected resolved lookup"),
+        }
+
+        let only4 = resolve_gateway_configured(
+            domain.clone(),
+            443,
+            DnsQueryStrategy::UseIpv4,
+            None,
+            Ok(raw.clone()),
+        );
+        match only4 {
+            ConfiguredLookupResult::Resolved(lookup) => assert_eq!(
+                lookup.socket_addrs(),
+                [SocketAddr::from(([192, 168, 43, 1], 443))]
+            ),
+            _ => panic!("expected IPv4 lookup"),
+        }
+
+        let only6 = resolve_gateway_configured(
+            domain.clone(),
+            443,
+            DnsQueryStrategy::UseIpv6,
+            None,
+            Ok(raw.clone()),
+        );
+        match only6 {
+            ConfiguredLookupResult::Resolved(lookup) => assert_eq!(
+                lookup.socket_addrs(),
+                ["[2001:db8::1]:443".parse::<SocketAddr>().unwrap()]
+            ),
+            _ => panic!("expected IPv6 lookup"),
+        }
+
+        // A family the device does not have is an empty answer, not a wrong
+        // address.
+        let no_family = resolve_gateway_configured(
+            domain.clone(),
+            443,
+            DnsQueryStrategy::UseIpv6,
+            None,
+            Ok(vec!["192.168.43.1".parse().unwrap()]),
+        );
+        assert!(matches!(
+            no_family,
+            ConfiguredLookupResult::Negative {
+                negative: ConfiguredDnsNegative::NoData,
+                ..
+            }
+        ));
+        let none = resolve_gateway_configured(
+            domain.clone(),
+            443,
+            DnsQueryStrategy::UseIp,
+            None,
+            Ok(Vec::new()),
+        );
+        assert!(matches!(
+            none,
+            ConfiguredLookupResult::Negative {
+                negative: ConfiguredDnsNegative::NoData,
+                ..
+            }
+        ));
+
+        // The listing error is returned, not turned into an empty answer.
+        let failed = resolve_gateway_configured(
+            domain.clone(),
+            443,
+            DnsQueryStrategy::UseIp,
+            None,
+            Err(io::Error::other("netlink denied")),
+        );
+        assert!(matches!(failed, ConfiguredLookupResult::Unavailable { .. }));
+
+        // The alias-resolution TTL cap still applies.
+        let capped = resolve_gateway_configured(
+            domain,
+            443,
+            DnsQueryStrategy::UseIp,
+            Some(Duration::from_secs(2)),
+            Ok(raw),
+        );
+        match capped {
+            ConfiguredLookupResult::Resolved(lookup) => {
+                assert!(lookup.ttl().unwrap() <= Duration::from_secs(2));
+            }
+            _ => panic!("expected resolved lookup"),
+        }
+
+        // Case does not matter and a trailing dot (FQDN form) is accepted
+        // through the normalizer the resolver uses.
+        assert!(crate::gateway_hosts::is_gateway_host_name(
+            &normalize_dns_name("Gateway.MagicV2Ray.HuskyDG.Internal.").unwrap()
+        ));
     }
 }

@@ -186,6 +186,8 @@ pub(super) fn parse_dns_tcp_server_uri(
         (DnsServerTransport::TcpLocal, 53)
     } else if scheme.eq_ignore_ascii_case("tls") {
         (DnsServerTransport::TlsRouted, 853)
+    } else if scheme.eq_ignore_ascii_case("tls+local") {
+        (DnsServerTransport::TlsLocal, 853)
     } else if scheme.eq_ignore_ascii_case("quic+local") {
         (DnsServerTransport::QuicLocal, 853)
     } else {
@@ -193,7 +195,7 @@ pub(super) fn parse_dns_tcp_server_uri(
     };
     let Some(authority) = remainder.strip_prefix("//") else {
         return Err(
-            "dns stream server URL must use `tcp://`, `tcp+local://`, `tls://`, or `quic+local://`"
+            "dns stream server URL must use `tcp://`, `tcp+local://`, `tls://`, `tls+local://`, or `quic+local://`"
                 .to_owned(),
         );
     };

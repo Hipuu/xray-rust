@@ -2,10 +2,10 @@
   "variant": "nav",
   "user_agent": "",
   "versions": {
-    "chrome": 148,
-    "firefox": 151,
-    "safari": "26.6",
-    "curl": "8.19.0"
+    "chrome": 158,
+    "firefox": 160,
+    "safari": "27.1",
+    "curl": "8.22.0"
   },
   "headers": [
     {
@@ -30,7 +30,7 @@
     },
     {
       "key": "Sec-CH-UA",
-      "value": "\"Chromium\";v=\"148\", \"Google Chrome\";v=\"148\", \"Not/A)Brand\";v=\"99\""
+      "value": "\"Chromium\";v=\"158\", \"Not.A/Brand\";v=\"24\", \"Google Chrome\";v=\"158\""
     },
     {
       "key": "Sec-CH-UA-Mobile",
@@ -62,7 +62,7 @@
     },
     {
       "key": "User-Agent",
-      "value": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36"
+      "value": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36"
     }
   ]
 }

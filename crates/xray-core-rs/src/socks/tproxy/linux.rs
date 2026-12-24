@@ -217,7 +217,7 @@ async fn serve_tcp(
                 let ctx=context.clone();
                 connections.spawn(async move {
                     handle_socks_connect::<false>(stream,target(destination,Network::Tcp),None,ctx.inbound_tag,ctx.config,
-                        ctx.router,ctx.dns,ctx.dialer,ctx.sniffing,ctx.policy,ctx.logger,ctx.registry).await;
+                        ctx.router,ctx.dns,ctx.dialer,ctx.sniffing,ctx.policy,ctx.logger,ctx.registry,None).await;
                 });
             }
         }
@@ -269,7 +269,7 @@ async fn serve_udp(
                 let ctx=SocksUdpFlowContext {reply:UdpReply::Transparent(reply),client_addr:client,local_addr:None,user:None,
                     inbound_tag:context.inbound_tag.clone(),config:context.config.clone(),outbound_router:context.router.clone(),
                     dns_resolvers:context.dns.clone(),transport_dialer:context.dialer.clone(),sniffing:context.sniffing.clone(),
-                    runtime_logger:context.logger.clone(),connection_registry:context.registry.clone()};
+                    runtime_logger:context.logger.clone(),connection_registry:context.registry.clone(),process:None};
                 let close=shutdown.clone();let completed_key=key.clone();
                 let abort_handle=tasks.spawn(async move {
                     bridge_socks_udp_flow(target,ctx,receiver,close,permits.pending_open).await;

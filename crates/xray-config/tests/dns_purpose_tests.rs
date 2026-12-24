@@ -230,5 +230,5 @@ fn localdns_uses_the_system_dns_transport() {
         assert!(matches!(server, DnsServerConfig::Policy(_)));
     }
     assert_eq!(config.dns.servers[0].id(), "outbound-dns-1");
-    assert!(config.dns.servers[0].has_domains() == false);
+    assert!(!config.dns.servers[0].has_domains());
 }

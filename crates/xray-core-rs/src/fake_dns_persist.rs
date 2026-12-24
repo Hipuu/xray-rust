@@ -381,7 +381,10 @@ mod tests {
             text,
             "p\ttwo.example\t198.18.0.2\np\tone.example\t198.18.0.3\n"
         );
-        let mut extra = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        let mut extra = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
         extra.write_all(b"p\tthree.example\t198.18.0.4\n").unwrap();
         drop(extra);
         let mut third = FdStore { fd: -1, size: 0 };

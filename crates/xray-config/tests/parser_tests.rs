@@ -3225,6 +3225,50 @@ fn parses_dns_over_tls_authority_forms_with_port_853_default() {
 }
 
 #[test]
+fn parses_dns_over_tls_local_authority_forms_as_the_fork_does() {
+    let raw = raw_with_dns_servers(
+        r#"
+          "tls+local://resolver.example",
+          "TLS+local://192.0.2.53:8853",
+          "tls+local://[2001:db8::53]"
+        "#,
+    );
+
+    let parsed = parse_xray_json(&raw).expect("DNS-over-TLS local authority forms should parse");
+    let actual = parsed
+        .config
+        .dns
+        .servers
+        .iter()
+        .map(|server| (server.transport(), server.endpoint()))
+        .collect::<Vec<_>>();
+
+    assert_eq!(
+        actual,
+        [
+            (
+                DnsServerTransport::TlsLocal,
+                DnsServerEndpoint::Domain {
+                    domain: "resolver.example".to_owned(),
+                    port: 853,
+                },
+            ),
+            (
+                DnsServerTransport::TlsLocal,
+                DnsServerEndpoint::Ip(SocketAddr::from(([192, 0, 2, 53], 8853))),
+            ),
+            (
+                DnsServerTransport::TlsLocal,
+                DnsServerEndpoint::Ip(SocketAddr::new(
+                    IpAddr::V6("2001:db8::53".parse().unwrap()),
+                    853,
+                )),
+            ),
+        ]
+    );
+}
+
+#[test]
 fn parses_dns_over_https_urls_with_path_query_and_port_443_default() {
     let raw = raw_with_dns_servers(
         r#"

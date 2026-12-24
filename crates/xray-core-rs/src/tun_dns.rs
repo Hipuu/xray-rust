@@ -107,6 +107,7 @@ impl DnsProxyUpstream {
         matches!(
             self.transport(),
             xray_config::DnsServerTransport::TcpLocal
+                | xray_config::DnsServerTransport::TlsLocal
                 | xray_config::DnsServerTransport::HttpsLocal
                 | xray_config::DnsServerTransport::QuicLocal
                 | xray_config::DnsServerTransport::System
@@ -3558,7 +3559,8 @@ async fn proxy_udp_payload(
             }
             xray_config::DnsServerTransport::TcpRouted
             | xray_config::DnsServerTransport::TcpLocal
-            | xray_config::DnsServerTransport::TlsRouted => {
+            | xray_config::DnsServerTransport::TlsRouted
+            | xray_config::DnsServerTransport::TlsLocal => {
                 let target = upstream.target(RoutingNetwork::Tcp);
                 let selected = if upstream.is_local() {
                     Ok((None, "local"))
@@ -3867,7 +3869,10 @@ async fn open_dns_tcp_pooled_connection(
             .await?
         }
     };
-    let stream = if upstream.transport() == xray_config::DnsServerTransport::TlsRouted {
+    let stream = if matches!(
+        upstream.transport(),
+        xray_config::DnsServerTransport::TlsRouted | xray_config::DnsServerTransport::TlsLocal
+    ) {
         let connector = context.dns_tls_connector.as_deref().map_err(|message| {
             std::io::Error::other(format!("DNS TLS connector unavailable: {message}"))
         })?;

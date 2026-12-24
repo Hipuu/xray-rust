@@ -47,6 +47,13 @@ use crate::{
     VlessUdpFraming,
 };
 
+/// Go's `windowsUDPConn.ReadFrom` wrapper (a9f182b3): only Windows reports a
+/// datagram larger than the receive buffer as an error (`WSAEMSGSIZE`, 10040);
+/// the listener skips it instead of stopping.
+fn windows_oversized_datagram(error: &std::io::Error) -> bool {
+    cfg!(windows) && error.raw_os_error() == Some(10040)
+}
+
 // On Linux the download of a TCP relay leaves user space where it can.
 #[cfg(not(target_os = "linux"))]
 use crate::policy::copy_bidirectional_with_idle_timeout_and_traffic as relay_tcp;
@@ -61,6 +68,9 @@ const SOCKS_UDP_MAX_FLOWS_GLOBAL: usize = 1024;
 const SOCKS_UDP_MAX_PENDING_OPENS_GLOBAL: usize = 64;
 const SOCKS_UDP_FLOW_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const SOCKS_UDP_BUDGET_LOG_INTERVAL: Duration = Duration::from_secs(5);
+/// Xray's `flowMaxUDPRays`: a flow-mode UDP socket drops every ray when a
+/// new one would exceed this many.
+const FLOW_MAX_UDP_RAYS: usize = 1024;
 const SOCKS_VLESS_UDP_FLUSH_BATCH: usize = 16;
 const SOCKS_VLESS_UDP_FLUSH_INTERVAL: Duration = Duration::from_millis(2);
 const SOCKS_TCP_SNIFF_TIMEOUT: Duration = Duration::from_millis(250);
@@ -132,6 +142,9 @@ struct SocksUdpFlowContext {
     sniffing: Option<InboundSniffingConfig>,
     runtime_logger: RuntimeLogger,
     connection_registry: Arc<ConnectionRegistry>,
+    /// The owner UID reported by a bridge (flow metadata), which replaces the
+    /// process lookup for `process` rules.
+    process: Option<String>,
 }
 
 /// The shared relay keeps routing, DNS/FakeDNS and protocol framing identical.
@@ -145,6 +158,17 @@ enum UdpReply {
     Reverse {
         session: crate::reverse::Session,
         source: Option<SocketAddr>,
+    },
+    /// A bpf2socks flow-mode reply: flow metadata framing, sent back to the
+    /// bridge's socket while routing sees the flow's own source endpoint.
+    Flow {
+        socket: Arc<UdpSocket>,
+        token: Arc<Vec<u8>>,
+        /// Where the reply datagram is sent (the bridge's upstream socket).
+        sender: SocketAddr,
+        /// The destination of the flow's first datagram, used as the reply
+        /// header's source when the reply carries no IP address.
+        first: SocketAddr,
     },
 }
 impl SocksUdpFlowContext {
@@ -160,6 +184,22 @@ impl SocksUdpFlowContext {
                 socket.send_to(payload, self.client_addr).await.map(|_| ())
             }
             UdpReply::Reverse { session, .. } => session.send_datagram(source, payload).await,
+            UdpReply::Flow {
+                socket,
+                token,
+                sender,
+                first,
+            } => {
+                // Go names the reply's source after the remote peer when the
+                // reply carries an IP, else after the flow's first destination.
+                let peer = match &source.addr {
+                    TargetAddr::Ip(ip) => SocketAddr::new(*ip, source.port),
+                    _ => *first,
+                };
+                let packet =
+                    crate::flow_metadata::encode_flow_reply(peer, self.client_addr, payload, token);
+                socket.send_to(&packet, *sender).await.map(|_| ())
+            }
         }
     }
 
@@ -228,6 +268,27 @@ struct SocksUdpFlowEntry {
     global_permit: OwnedSemaphorePermit,
 }
 
+/// bpf2socks flow mode's token: the password of a password-authenticated
+/// inbound's `__asterisk_flow_v1` account, when nonempty. Its presence replaces
+/// SOCKS/HTTP on the inbound and opens a flow-mode UDP socket beside it.
+pub(crate) fn socks_flow_token(auth: &SocksInboundAuth) -> Option<&[u8]> {
+    let SocksInboundAuth::Password(accounts) = auth else {
+        return None;
+    };
+    accounts
+        .iter()
+        .find(|account| account.user() == crate::flow_metadata::FLOW_USERNAME)
+        .map(|account| account.pass())
+        .filter(|pass| !pass.is_empty())
+}
+
+/// The owner a bpf2socks flow header reports for one TCP connection.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SocksFlowOrigin {
+    pub(crate) source: SocketAddr,
+    pub(crate) uid: u32,
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "listener tasks receive shared runtime dependencies explicitly"
@@ -244,11 +305,42 @@ pub async fn serve_socks_listener(
     policy: EffectivePolicy,
     runtime_logger: RuntimeLogger,
     connection_registry: Arc<ConnectionRegistry>,
+    flow_udp: Option<UdpSocket>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let mut connections = JoinSet::new();
     let mut accept_backoff = AcceptBackoff::new();
     let udp_budgets = SocksUdpBudgets::default();
+    let flow_udp_task = flow_udp.map(|socket| {
+        let settings = Arc::clone(&settings);
+        let inbound_tag = inbound_tag.clone();
+        let config = Arc::clone(&config);
+        let outbound_router = Arc::clone(&outbound_router);
+        let dns_resolvers = dns_resolvers.clone();
+        let transport_dialer = Arc::clone(&transport_dialer);
+        let sniffing = sniffing.clone();
+        let runtime_logger = runtime_logger.clone();
+        let connection_registry = Arc::clone(&connection_registry);
+        let shutdown = shutdown.clone();
+        let budgets = udp_budgets.clone();
+        tokio::spawn(async move {
+            serve_socks_flow_udp(
+                socket,
+                settings,
+                inbound_tag,
+                config,
+                outbound_router,
+                dns_resolvers,
+                transport_dialer,
+                sniffing,
+                runtime_logger,
+                connection_registry,
+                shutdown,
+                budgets,
+            )
+            .await;
+        })
+    });
 
     loop {
         if *shutdown.borrow() {
@@ -326,6 +418,10 @@ pub async fn serve_socks_listener(
 
     connections.abort_all();
     while connections.join_next().await.is_some() {}
+    if let Some(task) = flow_udp_task {
+        task.abort();
+        let _ = task.await;
+    }
 }
 
 /// Pins a UDP association to one client socket.
@@ -410,6 +506,25 @@ async fn handle_socks_connection(
     // One deadline from the accept covers the first byte and the whole
     // handshake, whichever protocol that byte selects.
     let deadline = tokio::time::Instant::now() + policy.handshake;
+    // Flow mode replaces SOCKS/HTTP on the inbound entirely.
+    if let Some(token) = socks_flow_token(auth) {
+        handle_socks_flow_tcp(
+            inbound,
+            deadline,
+            token,
+            inbound_tag,
+            config,
+            outbound_router,
+            dns_resolvers,
+            transport_dialer,
+            sniffing,
+            policy,
+            runtime_logger,
+            connection_registry,
+        )
+        .await;
+        return;
+    }
     // Like Xray-core, the first byte selects SOCKS 5, SOCKS 4/4a or, for
     // anything else, HTTP on the same port (`mixed` is only an alias).
     let mut first = [0_u8; 1];
@@ -501,6 +616,7 @@ async fn handle_socks_connection(
                 policy,
                 runtime_logger,
                 connection_registry,
+                None,
             )
             .await;
         }
@@ -534,6 +650,74 @@ async fn handle_socks_connection(
             .await;
         }
     }
+}
+
+/// A bpf2socks flow-mode TCP connection: the bridge prefixed the stream with a
+/// flow metadata header instead of a SOCKS handshake. The header names the
+/// original source, destination and owner UID; the rest of the stream is the
+/// payload, dispatched like a SOCKS `CONNECT` without a reply.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "connection tasks receive shared runtime dependencies explicitly"
+)]
+async fn handle_socks_flow_tcp(
+    mut inbound: TcpStream,
+    deadline: tokio::time::Instant,
+    token: &[u8],
+    inbound_tag: Option<String>,
+    config: Arc<CoreConfig>,
+    outbound_router: Arc<OutboundRouter>,
+    dns_resolvers: RuntimeDnsResolvers,
+    transport_dialer: Arc<TransportDialer>,
+    sniffing: Option<InboundSniffingConfig>,
+    policy: EffectivePolicy,
+    runtime_logger: RuntimeLogger,
+    connection_registry: Arc<ConnectionRegistry>,
+) {
+    let mut first = [0_u8; 16];
+    if !matches!(
+        tokio::time::timeout_at(deadline, inbound.read_exact(&mut first)).await,
+        Ok(Ok(_))
+    ) {
+        return;
+    }
+    if first[14] != 0 || usize::from(first[15]) > crate::flow_metadata::FLOW_TCP_REST_MAX {
+        return;
+    }
+    let mut rest = vec![0_u8; usize::from(first[15])];
+    if !matches!(
+        tokio::time::timeout_at(deadline, inbound.read_exact(&mut rest)).await,
+        Ok(Ok(_))
+    ) {
+        return;
+    }
+    let Some(header) = crate::flow_metadata::parse_tcp_flow(&first, &rest, token) else {
+        return;
+    };
+    let target = Target::new(
+        TargetAddr::Ip(header.destination.ip()),
+        header.destination.port(),
+        xray_routing::Network::Tcp,
+    );
+    handle_socks_connect::<false>(
+        inbound,
+        target,
+        None,
+        inbound_tag,
+        config,
+        outbound_router,
+        dns_resolvers,
+        transport_dialer,
+        sniffing,
+        policy,
+        runtime_logger,
+        connection_registry,
+        Some(SocksFlowOrigin {
+            source: header.source,
+            uid: header.uid,
+        }),
+    )
+    .await;
 }
 
 /// SOCKS 4/4a `CONNECT`, which Xray-core refuses while the inbound requires
@@ -585,6 +769,7 @@ async fn handle_socks4_connection(
         policy,
         runtime_logger,
         connection_registry,
+        None,
     )
     .await;
 }
@@ -643,12 +828,15 @@ pub(crate) async fn handle_socks_connect<const SOCKS_REPLY: bool>(
     policy: EffectivePolicy,
     runtime_logger: RuntimeLogger,
     connection_registry: Arc<ConnectionRegistry>,
+    flow_origin: Option<SocksFlowOrigin>,
 ) {
-    let source = runtime_logger.is_enabled().then(|| {
-        inbound
-            .peer_addr()
-            .map_or_else(|_| "unknown".to_owned(), |addr| addr.to_string())
-    });
+    let client_peer = flow_origin
+        .map(|origin| origin.source)
+        .or_else(|| inbound.peer_addr().ok());
+    let process = flow_origin.map(|origin| origin.uid.to_string());
+    let source = runtime_logger
+        .is_enabled()
+        .then(|| client_peer.map_or_else(|| "unknown".to_owned(), |addr| addr.to_string()));
     let sniffing_config = sniffing.as_ref();
     let restored_target = dns_resolvers.outbound.restore_client_target(&target);
     let provenance = restored_target.provenance;
@@ -699,12 +887,14 @@ pub(crate) async fn handle_socks_connect<const SOCKS_REPLY: bool>(
 
     let route = RouteContext {
         inbound_tag: inbound_tag.as_deref(),
-        source: inbound.peer_addr().ok(),
+        source: client_peer,
         local: inbound.local_addr().ok(),
         user: user.as_ref().map(InboundUser::as_str),
         protocol: protocol.map(crate::sniffing::SniffedProtocol::name),
         attributes: attributes.as_ref(),
-        process: None,
+        process: process.as_deref(),
+        process_path: None,
+        process_is_self: false,
     };
     let selected = match outbound_router
         .select_tcp_session_outbound_with_tag_and_resolver(
@@ -815,7 +1005,7 @@ pub(crate) async fn handle_socks_connect<const SOCKS_REPLY: bool>(
     let outbound_label = crate::debug_log::tcp_outbound_label(&outbound);
     let client = outbound
         .names_the_client()
-        .then(|| inbound.peer_addr().ok().map(InboundSource::tcp))
+        .then(|| client_peer.map(InboundSource::tcp))
         .flatten();
     let opened = tokio::select! {
         result = tokio::time::timeout(
@@ -1151,8 +1341,10 @@ async fn handle_socks_udp_associate(
                 }
             }
             received = socket.recv_from(&mut buffer) => {
-                let Ok((len, client_addr)) = received else {
-                    break;
+                let (len, client_addr) = match received {
+                    Ok(value) => value,
+                    Err(error) if windows_oversized_datagram(&error) => continue,
+                    Err(_) => break,
                 };
                 if client_lock.as_mut().is_some_and(|lock| !lock.admits(client_addr)) {
                     continue;
@@ -1209,6 +1401,7 @@ async fn handle_socks_udp_associate(
                     sniffing: sniffing.clone(),
                     runtime_logger: runtime_logger.clone(),
                     connection_registry: Arc::clone(&connection_registry),
+                    process: None,
                 };
                 let target = datagram.target;
                 let completion_key = flow_key.clone();
@@ -1246,6 +1439,231 @@ async fn handle_socks_udp_associate(
     while flow_tasks.join_next().await.is_some() {}
 }
 
+/// The bpf2socks flow-mode UDP server: one socket beside the TCP listener
+/// carries every client's datagrams, each prefixed with a flow metadata
+/// header. As in Xray, a ray is keyed by the header's source and owner UID (a
+/// bridge socket may carry several clients); the first destination is
+/// remembered for reply framing. A new ray beyond [`FLOW_MAX_UDP_RAYS`] drops
+/// every ray of the socket.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "listener tasks receive shared runtime dependencies explicitly"
+)]
+async fn serve_socks_flow_udp(
+    socket: UdpSocket,
+    settings: Arc<SocksInboundSettings>,
+    inbound_tag: Option<String>,
+    config: Arc<CoreConfig>,
+    outbound_router: Arc<OutboundRouter>,
+    dns_resolvers: RuntimeDnsResolvers,
+    transport_dialer: Arc<TransportDialer>,
+    sniffing: Option<InboundSniffingConfig>,
+    runtime_logger: RuntimeLogger,
+    connection_registry: Arc<ConnectionRegistry>,
+    mut shutdown: watch::Receiver<bool>,
+    budgets: SocksUdpBudgets,
+) {
+    let Some(token) =
+        socks_flow_token(&settings.auth).map(|token| Arc::<Vec<u8>>::new(token.to_vec()))
+    else {
+        return;
+    };
+    let socket = Arc::new(socket);
+    let Ok(local_addr) = socket.local_addr() else {
+        return;
+    };
+    let mut flows = HashMap::<(SocketAddr, u32, Target), SocksUdpFlowEntry>::new();
+    let mut flow_tasks = JoinSet::new();
+    let mut activity_sequence = 0u64;
+    let mut buffer = vec![0; SOCKS_UDP_BUFFER_SIZE];
+    loop {
+        tokio::select! {
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    break;
+                }
+            }
+            joined = flow_tasks.join_next_with_id(), if !flow_tasks.is_empty() => {
+                match joined {
+                    Some(Ok((task_id, flow_key))) => {
+                        remove_socks_udp_flow_by_task_id(&mut flows, task_id, Some(&flow_key));
+                    }
+                    Some(Err(error)) => {
+                        remove_socks_udp_flow_by_task_id(&mut flows, error.id(), None);
+                    }
+                    None => {}
+                }
+            }
+            received = socket.recv_from(&mut buffer) => {
+                let (len, bridge_addr) = match received {
+                    Ok(value) => value,
+                    Err(error) if windows_oversized_datagram(&error) => continue,
+                    Err(_) => break,
+                };
+                let Some((header, consumed)) =
+                    crate::flow_metadata::parse_flow(&buffer[..len], true, &token)
+                else {
+                    continue;
+                };
+                // Xray drops a datagram without a payload.
+                if consumed == len {
+                    continue;
+                }
+                let payload = Bytes::copy_from_slice(&buffer[consumed..len]);
+                let destination = header.destination;
+                let target = Target::new(
+                    TargetAddr::Ip(destination.ip()),
+                    destination.port(),
+                    xray_routing::Network::Udp,
+                );
+                let flow_key = (header.source, header.uid, target.clone());
+                activity_sequence = activity_sequence.wrapping_add(1);
+
+                let payload = match flows.get_mut(&flow_key) {
+                    Some(entry) => {
+                        entry.last_activity = activity_sequence;
+                        match entry.sender.try_send(payload) {
+                            Ok(()) => continue,
+                            Err(mpsc::error::TrySendError::Full(_)) => continue,
+                            Err(mpsc::error::TrySendError::Closed(payload)) => {
+                                if let Some(entry) = flows.remove(&flow_key) {
+                                    entry.abort_handle.abort();
+                                }
+                                payload
+                            }
+                        }
+                    }
+                    None => payload,
+                };
+
+                let Some(SocksUdpFlowPermits {
+                    global: global_permit,
+                    pending_open: pending_open_permit,
+                }) = admit_socks_flow_udp_ray(&mut flows, &budgets, &runtime_logger)
+                else {
+                    continue;
+                };
+
+                let (flow_sender, receiver) = mpsc::channel(SOCKS_UDP_FLOW_QUEUE);
+                if flow_sender.try_send(payload).is_err() {
+                    continue;
+                }
+                let context = SocksUdpFlowContext {
+                    reply: UdpReply::Flow {
+                        socket: Arc::clone(&socket),
+                        token: Arc::clone(&token),
+                        sender: bridge_addr,
+                        first: destination,
+                    },
+                    client_addr: header.source,
+                    local_addr: Some(local_addr),
+                    user: None,
+                    inbound_tag: inbound_tag.clone(),
+                    config: Arc::clone(&config),
+                    outbound_router: Arc::clone(&outbound_router),
+                    dns_resolvers: dns_resolvers.clone(),
+                    transport_dialer: Arc::clone(&transport_dialer),
+                    sniffing: sniffing.clone(),
+                    runtime_logger: runtime_logger.clone(),
+                    connection_registry: Arc::clone(&connection_registry),
+                    process: Some(header.uid.to_string()),
+                };
+                let completion_key = flow_key.clone();
+                let flow_shutdown = shutdown.clone();
+                let abort_handle = flow_tasks.spawn(async move {
+                    bridge_socks_udp_flow(
+                        target,
+                        context,
+                        receiver,
+                        flow_shutdown,
+                        pending_open_permit,
+                    )
+                    .await;
+                    completion_key
+                });
+                let task_id = abort_handle.id();
+                flows.insert(
+                    flow_key,
+                    SocksUdpFlowEntry {
+                        sender: flow_sender,
+                        abort_handle,
+                        task_id,
+                        last_activity: activity_sequence,
+                        global_permit,
+                    },
+                );
+            }
+        }
+    }
+
+    for (_, entry) in flows.drain() {
+        entry.abort_handle.abort();
+    }
+    flow_tasks.abort_all();
+    while flow_tasks.join_next().await.is_some() {}
+}
+
+/// Admission control for one flow-mode ray. At [`FLOW_MAX_UDP_RAYS`] every ray
+/// of the socket is dropped before the new one is admitted, as in Xray.
+fn admit_socks_flow_udp_ray(
+    flows: &mut HashMap<(SocketAddr, u32, Target), SocksUdpFlowEntry>,
+    budgets: &SocksUdpBudgets,
+    runtime_logger: &RuntimeLogger,
+) -> Option<SocksUdpFlowPermits> {
+    if flows.len() >= FLOW_MAX_UDP_RAYS {
+        for (_, entry) in flows.drain() {
+            entry.abort_handle.abort();
+        }
+    }
+    let pending_open = match Arc::clone(&budgets.pending_opens).try_acquire_owned() {
+        Ok(permit) => permit,
+        Err(_) => {
+            if runtime_logger.is_enabled() {
+                if let Some(drops) = budgets
+                    .exhaustion_log
+                    .pending_open_drops
+                    .register(monotonic_millis())
+                {
+                    runtime_logger.error(|| {
+                        format!(
+                            "socks udp pending-open budget exhausted \
+                             ({SOCKS_UDP_MAX_PENDING_OPENS_GLOBAL}): dropped a new flow's \
+                             datagram ({drops} drops since last report)"
+                        )
+                    });
+                }
+            }
+            return None;
+        }
+    };
+    let global = match Arc::clone(&budgets.global_flows).try_acquire_owned() {
+        Ok(permit) => permit,
+        Err(_) => {
+            if runtime_logger.is_enabled() {
+                if let Some(drops) = budgets
+                    .exhaustion_log
+                    .global_flow_drops
+                    .register(monotonic_millis())
+                {
+                    runtime_logger.error(|| {
+                        format!(
+                            "socks udp global flow budget exhausted \
+                             ({SOCKS_UDP_MAX_FLOWS_GLOBAL}): dropped a new flow's \
+                             datagram ({drops} drops since last report)"
+                        )
+                    });
+                }
+            }
+            return None;
+        }
+    };
+
+    Some(SocksUdpFlowPermits {
+        global,
+        pending_open,
+    })
+}
+
 /// Relays a UDP session the portal of a VLESS reverse proxy opened. A
 /// datagram goes to the address its frame names, else to the session's
 /// target; each destination is a flow of its own, routed and relayed as a
@@ -1276,6 +1694,7 @@ pub(crate) async fn relay_reverse_udp_session(
         sniffing: bridge.reverse.sniffing.clone(),
         runtime_logger: bridge.logger.clone(),
         connection_registry: Arc::clone(&bridge.registry),
+        process: None,
     };
     let budgets = SocksUdpBudgets::default();
     let mut flows = HashMap::<(SocketAddr, Target), SocksUdpFlowEntry>::new();
@@ -1489,10 +1908,10 @@ fn evict_oldest_socks_udp_flow(
     Some(entry.global_permit)
 }
 
-fn remove_socks_udp_flow_by_task_id(
-    flows: &mut HashMap<(SocketAddr, Target), SocksUdpFlowEntry>,
+fn remove_socks_udp_flow_by_task_id<K: Eq + std::hash::Hash + Clone>(
+    flows: &mut HashMap<K, SocksUdpFlowEntry>,
     task_id: TaskId,
-    completed_key: Option<&(SocketAddr, Target)>,
+    completed_key: Option<&K>,
 ) {
     if let Some(key) = completed_key {
         if flows.get(key).is_some_and(|entry| entry.task_id == task_id) {
@@ -1550,7 +1969,9 @@ async fn bridge_socks_udp_flow(
         protocol: sniffed_target
             .protocol
             .map(crate::sniffing::SniffedProtocol::name),
-        process: None,
+        process: context.process.as_deref(),
+        process_path: None,
+        process_is_self: false,
     };
     let selected = match context
         .outbound_router
@@ -2495,6 +2916,49 @@ mod tests {
             FakeIpTargetProvenance::Mapped,
             true,
         ));
+    }
+
+    #[test]
+    fn flow_token_needs_password_auth_and_nonempty_asterisk_flow_account() {
+        use xray_proxy::inbound::{SocksAccount, SocksInboundAuth};
+        let flow = |accounts: Vec<SocksAccount>| {
+            super::socks_flow_token(&SocksInboundAuth::Password(accounts)).map(<[u8]>::to_vec)
+        };
+        assert!(super::socks_flow_token(&SocksInboundAuth::NoAuth).is_none());
+        assert!(flow(Vec::new()).is_none());
+        assert!(flow(vec![SocksAccount::new(b"other", b"token").unwrap()]).is_none());
+        // A nonempty password enables flow mode even when it is not 32 bytes;
+        // every flow header then fails token checking, as in Xray.
+        assert_eq!(
+            flow(vec![
+                SocksAccount::new(b"__asterisk_flow_v1", b"short").unwrap()
+            ]),
+            Some(b"short".to_vec())
+        );
+        assert!(flow(vec![SocksAccount::new(b"__asterisk_flow_v1", b"").unwrap()]).is_none());
+        // Through the parser, a later account of the same name replaces the
+        // earlier one, as in Xray's account map.
+        let parsed = xray_config::parse_xray_json(
+            &serde_json::json!({
+                "inbounds": [{"tag": "socks-in", "protocol": "socks", "listen": "127.0.0.1",
+                    "port": 0, "settings": {"auth": "password", "accounts": [
+                        {"user": "__asterisk_flow_v1", "pass": "first"},
+                        {"user": "other", "pass": "otherpass"},
+                        {"user": "__asterisk_flow_v1", "pass": "second"}
+                    ]}}],
+                "outbounds": [{"protocol": "freedom"}]
+            })
+            .to_string(),
+        )
+        .unwrap()
+        .config;
+        let xray_config::InboundProtocol::Socks(settings) = &parsed.inbounds[0].protocol else {
+            panic!("socks inbound");
+        };
+        assert_eq!(
+            super::socks_flow_token(&settings.auth),
+            Some(&b"second"[..])
+        );
     }
 
     #[test]

@@ -36,6 +36,15 @@ xray-tun = { path = "../xray-tun" }
 xray-vless-encryption = { path = "../xray-vless-encryption" }
 zeroize.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
+    "Win32_System_Threading",
+] }
+
 [dev-dependencies]
 x25519-dalek.workspace = true
 base64.workspace = true

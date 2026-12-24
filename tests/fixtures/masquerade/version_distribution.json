@@ -3,30 +3,14 @@
   "installs": 25600,
   "chrome": [
     {
-      "version": "145",
-      "share": 0.0146
-    },
-    {
-      "version": "146",
-      "share": 0.1863
-    },
-    {
-      "version": "147",
-      "share": 0.2439
-    },
-    {
-      "version": "148",
-      "share": 0.5552
+      "version": "153",
+      "share": 1
     }
   ],
   "firefox": [
     {
-      "version": "150",
-      "share": 0.2913
-    },
-    {
-      "version": "151",
-      "share": 0.7087
+      "version": "155",
+      "share": 1
     }
   ],
   "safari": [

@@ -23,6 +23,10 @@ use xray_wireguard::{FlowLimits, Netstack};
 /// Xray's `retryInterval`: after a failed tunnel, flows take an existing one
 /// or the same error for this long, without dialing again.
 const RETRY_INTERVAL: Duration = Duration::from_secs(1);
+/// `retry.ExponentialBackoff(5, 100)` in `Client.establish` (765ab5aa): five
+/// dial attempts, sleeping 0, 100, 200, 300 and 400 ms between failures.
+const ESTABLISH_RETRY_ATTEMPTS: usize = 5;
+const ESTABLISH_RETRY_DELAY: Duration = Duration::from_millis(100);
 /// A tunnel the proxy closes this soon after it was established counts as
 /// a failed dial. Xray dials again for the next flow at once, so a proxy
 /// that answers and then hangs up costs a handshake for every flow.
@@ -100,6 +104,31 @@ enum Dial {
 enum Endpoint {
     Quic(SocketAddr),
     Tcp(Vec<SocketAddr>),
+}
+
+/// `retry.ExponentialBackoff(5, 100).On` in `Client.establish` (765ab5aa): at
+/// most [`ESTABLISH_RETRY_ATTEMPTS`] dial attempts, sleeping 0, 100, 200, 300
+/// and 400 ms after each failure, the last sleep included, as Go's retryer
+/// sleeps before it counts the attempt. The last failure is returned.
+async fn retry_establish_dial<T, F, Fut>(mut dial: F) -> Result<T, CoreError>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<T, CoreError>>,
+{
+    let mut attempts = 0usize;
+    let mut delay = Duration::ZERO;
+    loop {
+        let error = match dial().await {
+            Ok(value) => return Ok(value),
+            Err(error) => error,
+        };
+        tokio::time::sleep(delay).await;
+        attempts += 1;
+        if attempts >= ESTABLISH_RETRY_ATTEMPTS {
+            return Err(error);
+        }
+        delay += ESTABLISH_RETRY_DELAY;
+    }
 }
 
 /// Xray's `usesHTTP2`: HTTP/2 when the ALPN names `h2` and not `h3`.
@@ -476,6 +505,12 @@ impl MasqueOutbound {
     /// Xray's `establish`: a CONNECT-IP tunnel within ten seconds and the
     /// stack over it. `dialer` carries this outbound's socket options;
     /// `base`, for the HTTP/2 carrier, does not.
+    ///
+    /// The dial is retried on transient errors with `retry.ExponentialBackoff(5,
+    /// 100)` as Xray-core 765ab5aa's `Client.establish` does: at most five
+    /// attempts, sleeping 0, 100, 200, 300 and 400 ms between failures, all
+    /// within the one ten-second deadline, and stopping as soon as the outbound
+    /// closes.
     async fn establish(
         &self,
         endpoint: Endpoint,
@@ -483,72 +518,10 @@ impl MasqueOutbound {
         base: &TransportDialer,
     ) -> Result<Arc<Tunnel>, CoreError> {
         let mut shutdown = self.0.shutdown.subscribe();
-        let dial = async {
-            match (&self.0.dial, endpoint) {
-                (Dial::H3 { tls, quic, warp }, Endpoint::Quic(remote_addr)) => Ok(dial_h3(
-                    MasqueH3Config {
-                        remote_addr,
-                        tls: tls.clone(),
-                        socket_protector: dialer.socket_protector_arc(),
-                        quic: (**quic).clone(),
-                        authority: self.0.authority.clone(),
-                        request: self.0.request.clone(),
-                        warp: warp.clone(),
-                        // A realm introduction counts toward the ten seconds,
-                        // as it runs under the context of Xray's dial.
-                        realm: quic.udp_realm.as_ref().map(|_| dialer.realm_env()),
-                        network_changes: Some(dialer.network_changes().clone()),
-                    },
-                    dialer.tls_connector(),
-                )
-                .await?),
-                (
-                    Dial::H2 {
-                        carrier,
-                        keep_alive,
-                        warp,
-                    },
-                    Endpoint::Tcp(candidates),
-                ) => {
-                    let stream = carrier.open(&candidates, &[], base).await?;
-                    let (mut stream, addresses) = match warp {
-                        None => {
-                            negotiated_h2(stream.negotiated_alpn())?;
-                            (stream, None)
-                        }
-                        Some((warp, tls)) => {
-                            let warp_tls = warp.tls()?;
-                            let (stream, alpn) = base
-                                .tls_connector()
-                                .connect_warp_stream(stream, tls, &warp_tls)
-                                .await?;
-                            // Xray takes `h2`, or for WARP no protocol at all.
-                            if alpn.is_some() {
-                                negotiated_h2(alpn.as_deref())?;
-                            }
-                            (stream, Some(warp.addresses.clone()))
-                        }
-                    };
-                    stream.release_record_alignment();
-                    Ok(dial_h2(
-                        stream,
-                        MasqueH2Config {
-                            authority: self.0.authority.clone(),
-                            request: self.0.request.clone(),
-                            keep_alive: *keep_alive,
-                            warp: addresses,
-                        },
-                    )
-                    .await?)
-                }
-                _ => Err(CoreError::from(MasqueError::Dial(
-                    "the dial and its endpoint disagree".into(),
-                ))),
-            }
-        };
+        let establish = retry_establish_dial(|| self.dial_tunnel(&endpoint, dialer, base));
         let masque = tokio::select! { biased;
             _ = shutdown.changed() => return Err(MasqueError::Closed("the outbound is closed".into()).into()),
-            result = tokio::time::timeout(ESTABLISH_TIMEOUT, dial) => {
+            result = tokio::time::timeout(ESTABLISH_TIMEOUT, establish) => {
                 result.map_err(|_| CoreError::from(MasqueError::Timeout))??
             }
         };
@@ -561,6 +534,77 @@ impl MasqueOutbound {
             return Err(MasqueError::Closed("the outbound is closed".into()).into());
         }
         Ok(tunnel)
+    }
+
+    /// One attempt of Xray's `Transport.Dial`: the CONNECT-IP tunnel over
+    /// HTTP/3 or HTTP/2.
+    async fn dial_tunnel(
+        &self,
+        endpoint: &Endpoint,
+        dialer: &TransportDialer,
+        base: &TransportDialer,
+    ) -> Result<MasqueTunnel, CoreError> {
+        match (&self.0.dial, endpoint) {
+            (Dial::H3 { tls, quic, warp }, Endpoint::Quic(remote_addr)) => Ok(dial_h3(
+                MasqueH3Config {
+                    remote_addr: *remote_addr,
+                    tls: tls.clone(),
+                    socket_protector: dialer.socket_protector_arc(),
+                    quic: (**quic).clone(),
+                    authority: self.0.authority.clone(),
+                    request: self.0.request.clone(),
+                    warp: warp.clone(),
+                    // A realm introduction counts toward the ten seconds,
+                    // as it runs under the context of Xray's dial.
+                    realm: quic.udp_realm.as_ref().map(|_| dialer.realm_env()),
+                    network_changes: Some(dialer.network_changes().clone()),
+                },
+                dialer.tls_connector(),
+            )
+            .await?),
+            (
+                Dial::H2 {
+                    carrier,
+                    keep_alive,
+                    warp,
+                },
+                Endpoint::Tcp(candidates),
+            ) => {
+                let stream = carrier.open(candidates, &[], base).await?;
+                let (mut stream, addresses) = match warp {
+                    None => {
+                        negotiated_h2(stream.negotiated_alpn())?;
+                        (stream, None)
+                    }
+                    Some((warp, tls)) => {
+                        let warp_tls = warp.tls()?;
+                        let (stream, alpn) = base
+                            .tls_connector()
+                            .connect_warp_stream(stream, tls, &warp_tls)
+                            .await?;
+                        // Xray takes `h2`, or for WARP no protocol at all.
+                        if alpn.is_some() {
+                            negotiated_h2(alpn.as_deref())?;
+                        }
+                        (stream, Some(warp.addresses.clone()))
+                    }
+                };
+                stream.release_record_alignment();
+                Ok(dial_h2(
+                    stream,
+                    MasqueH2Config {
+                        authority: self.0.authority.clone(),
+                        request: self.0.request.clone(),
+                        keep_alive: *keep_alive,
+                        warp: addresses,
+                    },
+                )
+                .await?)
+            }
+            _ => Err(CoreError::from(MasqueError::Dial(
+                "the dial and its endpoint disagree".into(),
+            ))),
+        }
     }
 
     /// Xray's `newTunnel`: a stack of MTU 1280 on the assigned addresses,

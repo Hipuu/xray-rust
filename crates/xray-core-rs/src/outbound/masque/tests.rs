@@ -241,6 +241,55 @@ fn ranges_draw_within_their_bounds() {
     assert_eq!(draw_range(range(0, 0), &mut rng), 0);
 }
 
+/// Xray's `TestEstablishRetriesTransientDialErrors` (765ab5aa): a transient
+/// dial error is retried with `ExponentialBackoff(5, 100)` until it succeeds.
+#[tokio::test(start_paused = true)]
+async fn establish_retries_transient_dial_errors() {
+    let started = tokio::time::Instant::now();
+    let mut attempts = 0;
+    let result = retry_establish_dial(|| {
+        attempts += 1;
+        let attempt = attempts;
+        async move {
+            if attempt < 3 {
+                Err(MasqueError::Dial("publicKey mismatch".into()).into())
+            } else {
+                Ok(())
+            }
+        }
+    })
+    .await;
+    assert!(result.is_ok());
+    assert_eq!(attempts, 3, "got {attempts} dial attempts, want 3");
+    assert_eq!(
+        started.elapsed(),
+        Duration::from_millis(100),
+        "the second attempt sleeps 0 ms, the third 100 ms"
+    );
+}
+
+/// Xray's retryer gives up after five attempts, sleeping once after each,
+/// and returns the last dial error.
+#[tokio::test(start_paused = true)]
+async fn establish_stops_after_five_attempts() {
+    let started = tokio::time::Instant::now();
+    let mut attempts = 0;
+    let error = retry_establish_dial(|| {
+        attempts += 1;
+        let attempt = attempts;
+        async move { Err::<(), CoreError>(MasqueError::Status(attempt).into()) }
+    })
+    .await
+    .expect_err("every attempt failed");
+    assert_eq!(attempts, 5, "got {attempts} dial attempts, want 5");
+    assert_eq!(error.to_string(), "connect-ip: server responded with 5");
+    assert_eq!(
+        started.elapsed(),
+        Duration::from_millis(1000),
+        "0 + 100 + 200 + 300 + 400 ms of backoff"
+    );
+}
+
 #[test]
 fn open_timeout_adds_the_tunnel_dial() {
     assert_eq!(

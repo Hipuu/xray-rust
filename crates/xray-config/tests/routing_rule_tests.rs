@@ -259,6 +259,8 @@ fn route<'a>(source: &str, local: &str, user: Option<&'a str>) -> RouteContext<'
         local: Some(local.parse().unwrap()),
         user,
         process: None,
+        process_path: None,
+        process_is_self: false,
     }
 }
 

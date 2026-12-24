@@ -161,6 +161,59 @@ fn invalid_or_oversized_headers_and_size_changes_do_not_panic() {
     ));
 }
 
+/// Xray's `TestUDPDropsWhatDoesNotFit` (0e7cdd03): a non-standalone packet
+/// whose header plus payload exceeds the 4096-byte UDP size is dropped, while
+/// one that fills it exactly still goes out.
+#[test]
+fn drops_packets_that_do_not_fit_and_keeps_ones_that_fill_the_limit() {
+    let four = CustomItem {
+        packet: vec![1, 2, 3, 4],
+        ..item()
+    };
+    let mut mask = UdpHeader::new(Arc::new(HeaderCustomUdpConfig {
+        standalone: false,
+        client: vec![four.clone()],
+        server: vec![four],
+    }))
+    .unwrap();
+    let now = Instant::now();
+    assert!(matches!(
+        mask.write(&vec![0; 4092], None, peer(), now),
+        Write::Packet(packet) if packet.len() == 4096 && packet[..4] == [1, 2, 3, 4]
+    ));
+    assert!(matches!(
+        mask.write(&vec![0; 4093], None, peer(), now),
+        Write::Drop
+    ));
+    assert!(matches!(
+        mask.write(&vec![0; 6000], None, peer(), now),
+        Write::Drop
+    ));
+}
+
+/// Xray's `TestUDPReadsNoMoreThanTheBuffer` (0e7cdd03): a read through a
+/// buffer shorter than the datagram keeps at most the bytes copied into it.
+#[test]
+fn reads_no_more_than_the_buffer() {
+    let four = CustomItem {
+        packet: vec![1, 2, 3, 4],
+        ..item()
+    };
+    let mut mask = UdpHeader::new(Arc::new(HeaderCustomUdpConfig {
+        standalone: false,
+        client: vec![four.clone()],
+        server: vec![four],
+    }))
+    .unwrap();
+    let now = Instant::now();
+    let mut packet = vec![1, 2, 3, 4];
+    packet.resize(3004, 0);
+    let buffer = &packet[..1452];
+    let offset = mask.read(buffer, peer(), now).unwrap();
+    assert_eq!(buffer.len() - offset, 1452 - 4);
+    assert!(mask.read(&packet[..3], peer(), now).is_none());
+}
+
 /// Xray-core's `matchUDPItems` holds a reused value to the state the last
 /// write left. Once another datagram has gone out, a reply to the one before
 /// it no longer matches: a mask that reuses a value drawn per datagram

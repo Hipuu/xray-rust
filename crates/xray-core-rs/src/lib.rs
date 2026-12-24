@@ -6,7 +6,7 @@ use std::{
 
 use async_trait::async_trait;
 use thiserror::Error;
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use xray_config::{
@@ -31,11 +31,13 @@ mod dns_outbound;
 mod dns_outbound_runtime;
 mod fake_dns;
 mod fake_dns_persist;
+mod flow_metadata;
 mod health;
 mod http;
 mod http_forward;
 mod outbound;
 mod policy;
+mod process;
 mod reverse;
 mod runtime_log;
 mod runtime_stats_log;
@@ -1493,6 +1495,16 @@ impl Core {
             if !inbound.allow_unauthenticated_lan && !addr.ip().is_loopback() {
                 return Err(CoreError::UnauthenticatedLanExposure);
             }
+            // bpf2socks flow mode serves UDP on the same address and port as
+            // its TCP listener (Xray's Socks inbound reports both networks).
+            let flow_udp = match &inbound.protocol {
+                InboundProtocol::Socks(settings)
+                    if socks::socks_flow_token(&settings.auth).is_some() =>
+                {
+                    Some(UdpSocket::bind(addr).await?)
+                }
+                _ => None,
+            };
             bound_listeners.push((
                 BoundInbound {
                     tag: inbound.tag.clone(),
@@ -1502,6 +1514,7 @@ impl Core {
                 inbound.sniffing.clone(),
                 policy::effective_policy_for_level(&self.config, inbound.user_level),
                 listener,
+                flow_udp,
             ));
         }
 
@@ -1539,7 +1552,7 @@ impl Core {
         let mut tasks = Vec::with_capacity(
             bound_listeners.len() + usize::from(has_tun_inbound) + usize::from(has_tun_inbound),
         );
-        for (bound, protocol, sniffing, policy, listener) in bound_listeners {
+        for (bound, protocol, sniffing, policy, listener, flow_udp) in bound_listeners {
             let inbound_tag = bound.tag.clone();
             let dns_resolvers = runtime_dns_resolvers.clone();
             let transport_dialer = Arc::clone(&self.transport_dialer);
@@ -1556,6 +1569,7 @@ impl Core {
                     policy,
                     self.runtime_logger.clone(),
                     Arc::clone(&self.connection_registry),
+                    flow_udp,
                     self.shutdown.subscribe(),
                 )),
                 InboundProtocol::Http(settings) => tokio::spawn(http::serve_http_listener(
@@ -1883,6 +1897,7 @@ fn take_name_server_policy_set(config: &mut CoreConfig) -> Arc<CompiledNameServe
                 ConfigDnsServerTransport::TcpRouted => NameServerTransport::TcpRouted,
                 ConfigDnsServerTransport::TcpLocal => NameServerTransport::TcpLocal,
                 ConfigDnsServerTransport::TlsRouted => NameServerTransport::TlsRouted,
+                ConfigDnsServerTransport::TlsLocal => NameServerTransport::TlsLocal,
                 ConfigDnsServerTransport::HttpsRouted => NameServerTransport::HttpsRouted,
                 ConfigDnsServerTransport::HttpsLocal => NameServerTransport::HttpsLocal,
                 ConfigDnsServerTransport::QuicLocal => NameServerTransport::QuicLocal,
@@ -2068,6 +2083,7 @@ fn configured_dns_resolver_from_config_with_transport(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn configured_dns_resolver_from_config_with_transport_mode(
     config: &CoreConfig,
     fallback: Arc<dyn DnsResolver>,
@@ -2877,6 +2893,7 @@ mod tests {
                 "tcp://resolver.example:5353",
                 "tcp+local://[2001:db8::53]",
                 "tls://secure-resolver.example",
+                "tls+local://local-secure-resolver.example",
                 "https://doh.example/dns-query",
                 "https+local://192.0.2.54:8443/custom?profile=mobile",
                 "quic+local://doq.example"
@@ -2899,14 +2916,15 @@ mod tests {
                 NameServerTransport::TcpRouted,
                 NameServerTransport::TcpLocal,
                 NameServerTransport::TlsRouted,
+                NameServerTransport::TlsLocal,
                 NameServerTransport::HttpsRouted,
                 NameServerTransport::HttpsLocal,
                 NameServerTransport::QuicLocal,
             ]
         );
-        assert_eq!(policies.https_path(4), Some("/dns-query"));
-        assert_eq!(policies.https_path(5), Some("/custom?profile=mobile"));
-        assert_eq!(policies.https_path(6), None);
+        assert_eq!(policies.https_path(5), Some("/dns-query"));
+        assert_eq!(policies.https_path(6), Some("/custom?profile=mobile"));
+        assert_eq!(policies.https_path(7), None);
     }
 
     #[test]

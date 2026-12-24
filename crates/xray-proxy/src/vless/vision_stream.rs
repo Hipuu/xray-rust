@@ -14,7 +14,6 @@ const MAX_CONTENT_LEN: usize = u16::MAX as usize;
 const READ_CHUNK_LEN: usize = 8 * 1024;
 const TLS_CLIENT_HANDSHAKE_START: [u8; 2] = [0x16, 0x03];
 const TLS_SERVER_HANDSHAKE_START: [u8; 3] = [0x16, 0x03, 0x03];
-const TLS_APPLICATION_DATA_START: [u8; 3] = [0x17, 0x03, 0x03];
 const TLS_13_SUPPORTED_VERSIONS: [u8; 6] = [0x00, 0x2b, 0x00, 0x02, 0x03, 0x04];
 const TLS_HANDSHAKE_TYPE_CLIENT_HELLO: u8 = 0x01;
 const TLS_HANDSHAKE_TYPE_SERVER_HELLO: u8 = 0x02;
@@ -134,6 +133,15 @@ pub struct VisionStream<S> {
     is_tls: bool,
     cipher: u16,
     remaining_server_hello: i32,
+    /// Bytes of the current inner TLS record that earlier writes have not
+    /// covered, -1 if unknown (`tlsRecordEnd`'s `remaining`).
+    record_remaining: i32,
+    /// The type byte of that record, 0 when unknown.
+    record_type: u8,
+    /// The tail of a write that followed the last complete record boundary.
+    /// It is sent after the switch to direct or unpadded mode, as Go's
+    /// recursive `WriteMultiBuffer(rest)` does.
+    pending_rest: BytesMut,
 }
 
 impl<S> VisionStream<S> {
@@ -160,6 +168,9 @@ impl<S> VisionStream<S> {
             is_tls: false,
             cipher: 0,
             remaining_server_hello: -1,
+            record_remaining: 0,
+            record_type: 0,
+            pending_rest: BytesMut::new(),
         }
     }
 
@@ -361,6 +372,25 @@ where
             self.pending_end_write_mode = false;
         }
 
+        // After the switch, the rest of a write that followed the last record
+        // boundary goes out unpadded (or directly, once XTLS is enabled).
+        while !self.pending_rest.is_empty() {
+            let written = if self.direct_write_mode {
+                std::task::ready!(
+                    Pin::new(&mut self.inner).poll_write_direct(cx, &self.pending_rest)
+                )?
+            } else {
+                std::task::ready!(Pin::new(&mut self.inner).poll_write(cx, &self.pending_rest))?
+            };
+            if written == 0 {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "failed to write vision rest",
+                )));
+            }
+            self.pending_rest.advance(written);
+        }
+
         Poll::Ready(Ok(()))
     }
 }
@@ -443,6 +473,7 @@ where
         if !this.pending_write.is_empty()
             || this.pending_direct_write_mode
             || this.pending_end_write_mode
+            || !this.pending_rest.is_empty()
         {
             std::task::ready!(this.poll_drain_pending(cx))?;
         }
@@ -467,12 +498,24 @@ where
         let accepted_len = cmp::min(input.len(), MAX_CONTENT_LEN);
         let input = &input[..accepted_len];
         this.filter_tls_packet(input);
-        if this.is_tls && is_complete_tls_application_data_records(input) {
+        // Records can span writes, so end the padding on the last record
+        // boundary in this write and send the rest after the switch (`rest`).
+        let (end, record_remaining, record_type) =
+            tls_record_end(input, this.record_remaining.max(0), this.record_type);
+        this.record_remaining = record_remaining;
+        this.record_type = record_type;
+        let is_complete = this.is_tls && end > 0;
+        let end = usize::try_from(end).unwrap_or(0).min(input.len());
+        if is_complete {
+            if end < input.len() {
+                this.pending_rest.extend_from_slice(&input[end..]);
+            }
+            let head = &input[..end];
             if this.enable_xtls {
-                this.queue_padded_write(input, VisionCommand::Direct, true)?;
+                this.queue_padded_write(head, VisionCommand::Direct, true)?;
                 this.pending_direct_write_mode = true;
             } else {
-                this.queue_padded_write(input, VisionCommand::End, true)?;
+                this.queue_padded_write(head, VisionCommand::End, true)?;
                 this.pending_end_write_mode = true;
             }
         } else if !this.is_tls12_or_above && this.packets_to_filter <= 1 {
@@ -515,36 +558,233 @@ fn vision_to_io(error: VisionError) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, error)
 }
 
-fn is_complete_tls_application_data_records(input: &[u8]) -> bool {
-    let mut offset = 0;
-    while offset < input.len() {
-        if input.len() - offset < HEADER_LEN {
-            return false;
-        }
-        if input[offset..offset + TLS_APPLICATION_DATA_START.len()] != TLS_APPLICATION_DATA_START {
-            return false;
-        }
-
-        let record_len = u16::from_be_bytes([input[offset + 3], input[offset + 4]]) as usize;
-        offset += HEADER_LEN;
-        if input.len() - offset < record_len {
-            return false;
-        }
-        offset += record_len;
+/// `tlsRecordEnd` (Xray-core 3f47266d): walks `input` as TLS records. The
+/// first `skip` bytes finish a record of type `typ` from an earlier write. It
+/// returns the end of the last complete application data record (0 if there is
+/// none, or if the write holds a handshake record), how many bytes of the last
+/// record are still to come (-1 if `input` is not TLS records or ends inside a
+/// record header) and the type of that record.
+fn tls_record_end(input: &[u8], skip: i32, mut typ: u8) -> (i32, i32, u8) {
+    let mut end: i32 = 0;
+    let mut i = usize::try_from(skip.max(0)).unwrap_or(0);
+    let mut handshake = skip > 0 && typ == 0x16;
+    if skip > 0 && typ == 0x17 && i <= input.len() {
+        end = skip;
     }
-
-    !input.is_empty()
+    while i + HEADER_LEN <= input.len() {
+        typ = input[i];
+        if !(0x14..=0x17).contains(&typ) || input[i + 1] != 0x03 {
+            return (0, -1, 0);
+        }
+        handshake = handshake || typ == 0x16;
+        let next = i + HEADER_LEN + (usize::from(input[i + 3]) << 8 | usize::from(input[i + 4]));
+        if typ == 0x17 && next <= input.len() {
+            end = i32::try_from(next).unwrap_or(i32::MAX);
+        }
+        i = next;
+    }
+    if handshake {
+        end = 0;
+    }
+    if i < input.len() {
+        return (end, -1, 0);
+    }
+    let remaining = i32::try_from(i as i64 - input.len() as i64).unwrap_or(i32::MAX);
+    if i > input.len() {
+        return (end, remaining, typ);
+    }
+    if i == input.len() {
+        return (end, 0, typ);
+    }
+    (end, remaining, typ)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::AsyncReadExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// Xray's `TestTlsRecordEnd` (3f47266d): a test of record parsing, built
+    /// from the Go test's header bytes.
+    #[test]
+    fn tls_record_end_tracks_boundaries_across_writes() {
+        let record = |typ: u8, n: usize, fill: u8| {
+            let mut r = vec![fill; 5 + n];
+            r[0] = typ;
+            r[1] = 3;
+            r[2] = 3;
+            r[3] = (n >> 8) as u8;
+            r[4] = n as u8;
+            r
+        };
+        let hs = record(0x16, 100, b'h');
+        let ad = record(0x17, 100, b'a');
+        let joined = |parts: &[&[u8]]| parts.concat();
+        let cases = [
+            ("aligned", joined(&[&ad, &ad]), 0, 0, 210, 0, 0x17),
+            ("cut", joined(&[&ad, &ad[..50]]), 0, 0, 105, 55, 0x17),
+            (
+                "carried data",
+                joined(&[&ad[60..], &ad]),
+                45,
+                0x17,
+                150,
+                0,
+                0x17,
+            ),
+            (
+                "carried data, cut",
+                joined(&[&ad[60..], &ad[..50]]),
+                45,
+                0x17,
+                45,
+                55,
+                0x17,
+            ),
+            (
+                "carried handshake",
+                joined(&[&hs[60..], &ad]),
+                45,
+                0x16,
+                0,
+                0,
+                0x17,
+            ),
+            ("inside a record", ad[..50].to_vec(), 80, 0x17, 0, 30, 0x17),
+            ("handshake", joined(&[&hs, &ad]), 0, 0, 0, 0, 0x17),
+            ("cut header", joined(&[&ad, &ad[..3]]), 0, 0, 105, -1, 0),
+            (
+                "not tls",
+                b"GET / HTTP/1.1\r\n\r\n".to_vec(),
+                0,
+                0,
+                0,
+                -1,
+                0,
+            ),
+        ];
+        for (name, data, skip, typ, end, remaining, last_type) in cases {
+            assert_eq!(
+                tls_record_end(&data, skip, typ),
+                (end, remaining, last_type),
+                "{name}"
+            );
+        }
+    }
 
     const USER_ID: [u8; USER_ID_LEN] = [
         0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e,
         0x0f,
     ];
+
+    /// Xray's `TestVisionWriterSwitchesOnBackToBackRecords` (3f47266d):
+    /// records can span writes, so padding ends on the last complete record
+    /// boundary in a write and the rest of that write follows the switch.
+    #[tokio::test]
+    async fn switches_on_back_to_back_records_across_writes() {
+        let record = |typ: u8, n: usize, handshake_type: Option<u8>| {
+            let mut r: Vec<u8> = (0..(5 + n)).map(|i| (i % 251) as u8).collect();
+            r[0] = typ;
+            r[1] = 3;
+            r[2] = 3;
+            r[3] = (n >> 8) as u8;
+            r[4] = n as u8;
+            if let Some(kind) = handshake_type {
+                r[5] = kind;
+            }
+            r
+        };
+        // The client's ClientHello, then ChangeCipherSpec + Finished, then
+        // full-size application data records with no pause in between. The
+        // ClientHello write is what marks the stream as TLS.
+        let hello = record(0x16, 100, Some(0x01));
+        let mut up = record(0x14, 1, None);
+        up.extend_from_slice(&record(0x17, 53, None));
+        for _ in 0..8 {
+            up.extend_from_slice(&record(0x17, 16401, None));
+        }
+        let _ = hello;
+
+        let cases: [(&str, &[usize], usize); 3] = [
+            ("first batch ends on the boundary", &[64], 64),
+            ("8 KiB first batch", &[8192], 64),
+            ("boundary inside a short batch", &[100], 64),
+        ];
+        for (name, batches, want) in cases {
+            let (client, mut server) = tokio::io::duplex(1 << 20);
+            let mut stream = VisionStream::new(client, USER_ID, [0, 0, 0, 0]);
+            let reader = tokio::spawn(async move {
+                let mut out = Vec::new();
+                server.read_to_end(&mut out).await.unwrap();
+                out
+            });
+            // As the Go test sets the traffic state directly: TLS 1.3 with
+            // XTLS enabled, no packets left to filter.
+            stream.enable_xtls = true;
+            stream.is_tls12_or_above = true;
+            stream.write_all(&hello).await.unwrap();
+            stream.packets_to_filter = 0;
+            let mut i = 0;
+            let mut batch = 0;
+            while i < up.len() {
+                let n = batches
+                    .get(batch)
+                    .copied()
+                    .unwrap_or(65_536)
+                    .min(up.len() - i);
+                stream.write_all(&up[i..i + n]).await.unwrap();
+                i += n;
+                batch += 1;
+            }
+            stream.shutdown().await.unwrap();
+            drop(stream);
+            let written = reader.await.unwrap();
+
+            // Unpad the frames: the first has the 16-byte user id prefix.
+            let mut offset = USER_ID_LEN;
+            let mut content = Vec::new();
+            let mut last_command = 0u8;
+            while offset + HEADER_LEN <= written.len() {
+                let command = written[offset];
+                if command > 2 {
+                    break;
+                }
+                let content_len =
+                    u16::from_be_bytes([written[offset + 1], written[offset + 2]]) as usize;
+                let padding_len =
+                    u16::from_be_bytes([written[offset + 3], written[offset + 4]]) as usize;
+                let total = HEADER_LEN + content_len + padding_len;
+                if offset + total > written.len() {
+                    break;
+                }
+                content.extend_from_slice(
+                    &written[offset + HEADER_LEN..offset + HEADER_LEN + content_len],
+                );
+                last_command = command;
+                offset += total;
+                if command != VisionCommand::Continue as u8 {
+                    break;
+                }
+            }
+            let raw = &written[offset..];
+            assert_eq!(
+                last_command,
+                VisionCommand::Direct as u8,
+                "{name}: padding did not end with CommandPaddingDirect"
+            );
+            assert_eq!(
+                content.len(),
+                hello.len() + want,
+                "{name}: padding ended at {}",
+                content.len()
+            );
+            let mut all = content;
+            all.extend_from_slice(raw);
+            let mut expected = hello.clone();
+            expected.extend_from_slice(&up);
+            assert_eq!(all, expected, "{name}: padded + raw bytes do not match");
+        }
+    }
 
     #[tokio::test]
     async fn reads_raw_bytes_after_direct_block() {

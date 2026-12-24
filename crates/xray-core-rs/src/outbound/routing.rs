@@ -29,16 +29,24 @@ pub(super) async fn select_routed_target_with_resolver<'a>(
     dns_resolver: &dyn DnsResolver,
 ) -> Result<Option<&'a RoutingRuleTarget>, CoreError> {
     let original_ip = target_domain(target).and(original_ip);
+    let identity = resolve_process(
+        routing,
+        route,
+        Some(target_network(target)),
+        target_ip(target).or(original_ip),
+        Some(target.port),
+    );
+    let route = route_with_process(route, identity.as_ref());
     if routing.domain_strategy == RoutingDomainStrategy::IpOnDemand {
         if let Some(domain) = target_domain(target) {
-            return select_on_demand(routing, route, domain, target, original_ip, dns_resolver)
+            return select_on_demand(routing, &route, domain, target, original_ip, dns_resolver)
                 .await;
         }
     }
 
     if let Some(selected) = select_routed_target(
         routing,
-        route,
+        &route,
         target_domain(target),
         target_ip(target).or(original_ip),
         Some(target_network(target)),
@@ -52,7 +60,7 @@ pub(super) async fn select_routed_target_with_resolver<'a>(
             if let Ok(resolved) = dns_resolver.resolve_all(domain, target.port).await {
                 return Ok(select_routed_target_with_resolved_ips(
                     routing,
-                    route,
+                    &route,
                     Some(domain),
                     resolved.socket_addrs(),
                     Some(target_network(target)),
@@ -89,7 +97,11 @@ async fn select_on_demand<'a>(
             || !rule.matches_protocol(route.protocol)
             || !rule.matches_port(Some(target.port))
             || !rule.origin.matches_ports_and_user(route)
-            || !rule.matches_process(route.process)
+            || !rule.matches_process_identity(
+                route.process,
+                route.process_path,
+                route.process_is_self,
+            )
             || !rule.matches_attributes(route.attributes)
         {
             continue;
@@ -130,11 +142,19 @@ pub(super) fn select_routed_target<'a>(
     target_network: Option<Network>,
     target_port: Option<u16>,
 ) -> Option<&'a RoutingRuleTarget> {
+    let identity = resolve_process(routing, route, target_network, target_ip, target_port);
+    let route = route_with_process(route, identity.as_ref());
     routing
         .rules
         .iter()
         .find(|rule| {
-            rule.matches_route(route, target_domain, target_ip, target_network, target_port)
+            rule.matches_route(
+                &route,
+                target_domain,
+                target_ip,
+                target_network,
+                target_port,
+            )
         })
         .map(|rule| &rule.target)
 }
@@ -147,13 +167,15 @@ pub(super) fn select_routed_target_with_resolved_ips<'a>(
     target_network: Option<Network>,
     target_port: Option<u16>,
 ) -> Option<&'a RoutingRuleTarget> {
+    let identity = resolve_process(routing, route, target_network, None, target_port);
+    let route = route_with_process(route, identity.as_ref());
     routing
         .rules
         .iter()
         .find(|rule| {
             target_addrs.iter().any(|target_addr| {
                 rule.matches_route(
-                    route,
+                    &route,
                     target_domain,
                     Some(&target_addr.ip()),
                     target_network,
@@ -162,4 +184,55 @@ pub(super) fn select_routed_target_with_resolved_ips<'a>(
             })
         })
         .map(|rule| &rule.target)
+}
+
+/// The routing context with a looked-up owner applied, if the flow did not
+/// already carry one.
+fn route_with_process<'a>(
+    route: &RouteContext<'a>,
+    identity: Option<&'a crate::process::ProcessIdentity>,
+) -> RouteContext<'a> {
+    match identity {
+        Some(identity) if route.process.is_none() => RouteContext {
+            process: Some(identity.name.as_str()),
+            process_path: identity.abs_path.as_deref(),
+            process_is_self: identity.is_self,
+            ..*route
+        },
+        _ => *route,
+    }
+}
+
+/// `ProcessNameMatcher.Apply`: when the rules have a `process` condition and
+/// the flow did not already name its owner (a bridge reporting one, or a
+/// caller that set it), look the owner up once and route with it. An owner
+/// that cannot be found leaves the flow unnamed, matching no process rule, as
+/// Go's finder error makes the matcher return false.
+fn resolve_process(
+    routing: &RoutingConfig,
+    route: &RouteContext<'_>,
+    target_network: Option<Network>,
+    target_ip: Option<&IpAddr>,
+    target_port: Option<u16>,
+) -> Option<crate::process::ProcessIdentity> {
+    if route.process.is_some() {
+        return None;
+    }
+    if !routing
+        .rules
+        .iter()
+        .any(|rule| !rule.origin.process.is_empty())
+    {
+        return None;
+    }
+    let source = route.source?;
+    let network = match target_network? {
+        Network::Tcp => "tcp",
+        Network::Udp => "udp",
+    };
+    let target = match (target_ip, target_port) {
+        (Some(ip), Some(port)) => Some(SocketAddr::new(*ip, port)),
+        _ => None,
+    };
+    crate::process::lookup(network, source, target)
 }

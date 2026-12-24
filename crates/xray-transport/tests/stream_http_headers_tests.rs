@@ -8,8 +8,14 @@ mod stream_http_headers_tests {
 
     /// 2026-08-07 00:00:00 UTC. The instant the version-distribution fixture is
     /// frozen at, so the assertions below and the oracle's shares describe the
-    /// same day.
+    /// same day. Chrome and Firefox are still below their two-week anchor
+    /// releases on this day, so tests that need their draws to vary use
+    /// [`LATER_DAY`] instead.
     const MEASURED_DAY: i64 = 1_786_060_800;
+
+    /// 2026-12-25 00:00:00 UTC, after the two-week anchor releases, so Chrome
+    /// and Firefox draws span several versions.
+    const LATER_DAY: i64 = 1_798_156_800;
 
     /// The entropy the `i`th of `total` evenly spaced draws would carry.
     ///
@@ -344,30 +350,25 @@ mod stream_http_headers_tests {
 
     #[test]
     fn the_release_calendar_drives_the_versions() {
-        // Xray's own formulas with the PRNG term at zero. The Chrome anchor is
-        // 144 on 2026-01-13, but the formula subtracts 35 days before dividing,
-        // so it does not actually reach 144 until 2026-02-17.
+        // Xray's `twoWeekVersion` with the "late" term at zero: Chrome 153
+        // released 2026-09-08 and Firefox 155 on 2026-09-01, each 16 days per
+        // version after a 7-day rollout, and a device without a clock starts in
+        // the past (`max(days, 0) / 16`).
         let at = |unix: i64| BrowserVersions::at(unix, &VersionOffsets::NONE);
 
+        assert_eq!(at(1_788_825_600).chrome, 153, "2026-09-08, release day");
         assert_eq!(
-            at(1_771_286_400).chrome,
-            144,
-            "2026-02-17, anchor + 35 days"
+            at(1_789_430_400).chrome,
+            153,
+            "2026-09-15, still within the rollout week"
         );
-        assert_eq!(
-            at(1_774_224_000).chrome,
-            144,
-            "2026-03-23, anchor + 69 days"
-        );
-        assert_eq!(
-            at(1_774_310_400).chrome,
-            145,
-            "2026-03-24, anchor + 70 days"
-        );
-        assert_eq!(at(1_798_761_600).chrome, 153, "2027-01-01");
+        assert_eq!(at(1_790_841_600).chrome, 154, "2026-10-01");
+        assert_eq!(at(1_792_195_200).chrome, 155, "2026-10-17");
+        assert_eq!(at(1_798_761_600).chrome, 159, "2027-01-01");
 
-        assert_eq!(at(1_786_060_800).firefox, 151, "2026-08-07");
-        assert_eq!(at(1_798_761_600).firefox, 156, "2027-01-01");
+        assert_eq!(at(1_788_825_600).firefox, 155, "2026-09-08");
+        assert_eq!(at(1_790_208_000).firefox, 156, "2026-09-24");
+        assert_eq!(at(1_798_761_600).firefox, 162, "2027-01-01");
 
         assert_eq!(at(1_786_060_800).curl, "8.20.0", "2026-08-07");
         assert_eq!(at(1_798_761_600).curl, "8.23.0", "2027-01-01");
@@ -381,13 +382,14 @@ mod stream_http_headers_tests {
 
     #[test]
     fn a_wrong_clock_falls_back_to_the_anchor_releases() {
-        // Xray's formulas are unbounded below: at the Unix epoch they yield
-        // Chrome/-441 and curl/8.-342.0, which is a louder fingerprint than any
-        // stale version. A phone with a dead RTC really does boot in 1970.
+        // Xray's two-week Chrome and Firefox formulas clamp negative days to
+        // zero. Safari and curl are unbounded below in Xray: curl/8.-342.0 is a
+        // louder fingerprint than any stale version, so those keep the floor
+        // this port added.
         let epoch = BrowserVersions::at(0, &VersionOffsets::NONE);
 
-        assert_eq!(epoch.chrome, 144);
-        assert_eq!(epoch.firefox, 128);
+        assert_eq!(epoch.chrome, 153);
+        assert_eq!(epoch.firefox, 155);
         assert_eq!(epoch.curl, "8.0.0");
         assert!(
             epoch.safari.starts_with("26."),
@@ -395,12 +397,16 @@ mod stream_http_headers_tests {
             epoch.safari
         );
 
-        // The floor holds right up to the anchor date, where Xray itself would
-        // still say 143: the formula subtracts 35 days before dividing.
+        // The floor holds right up to the release dates.
         assert_eq!(
-            BrowserVersions::at(1_768_262_400, &VersionOffsets::NONE).chrome,
-            144,
-            "2026-01-13, the stated Chrome 144 release date"
+            BrowserVersions::at(1_788_825_600, &VersionOffsets::NONE).chrome,
+            153,
+            "2026-09-08, the Chrome 153 release date"
+        );
+        assert_eq!(
+            BrowserVersions::at(1_788_825_600, &VersionOffsets::NONE).firefox,
+            155,
+            "Firefox 155 is already out on 2026-09-08"
         );
     }
 
@@ -419,8 +425,8 @@ mod stream_http_headers_tests {
         const SAMPLES: u64 = 200_000;
 
         let domains: [OffsetDomain; 4] = [
-            ("chrome", |o| o.chrome_days, 105, 2.0),
-            ("firefox", |o| o.firefox_days, 50, 2.0),
+            ("chrome", |o| o.chrome_days, 42, 2.0),
+            ("firefox", |o| o.firefox_days, 42, 2.0),
             ("curl", |o| o.curl_days, 165, 2.0),
             ("safari", |o| o.safari_days, 75, 3.0),
         ];
@@ -575,18 +581,23 @@ mod stream_http_headers_tests {
         // The OS CSPRNG path has to agree with the pure one it is documented
         // against. The offset domain is small enough to enumerate, so the set
         // of reachable versions is exact rather than sampled.
-        let reachable: BTreeSet<u32> = (0..105)
+        let reachable: BTreeSet<u32> = (0..42)
             .map(|days| {
                 let offsets = VersionOffsets {
                     chrome_days: days,
                     ..VersionOffsets::NONE
                 };
-                BrowserVersions::at(MEASURED_DAY, &offsets).chrome
+                BrowserVersions::at(LATER_DAY, &offsets).chrome
             })
             .collect();
+        assert_eq!(
+            reachable,
+            BTreeSet::from([156, 157, 158, 159]),
+            "a 42-day late term spans at most three 16-day releases behind"
+        );
 
         for _ in 0..200 {
-            let drawn = BrowserVersions::at(MEASURED_DAY, &VersionOffsets::drawn()).chrome;
+            let drawn = BrowserVersions::at(LATER_DAY, &VersionOffsets::drawn()).chrome;
             assert!(
                 reachable.contains(&drawn),
                 "drew Chrome {drawn}, which is outside {reachable:?}"
@@ -601,7 +612,7 @@ mod stream_http_headers_tests {
         // the fingerprint draw is sampled.
         let mut drawn = BTreeSet::new();
         for _ in 0..200 {
-            drawn.insert(BrowserVersions::at(MEASURED_DAY, &VersionOffsets::drawn()).chrome);
+            drawn.insert(BrowserVersions::at(LATER_DAY, &VersionOffsets::drawn()).chrome);
         }
 
         assert!(drawn.len() > 1, "200 draws all reported {drawn:?}");

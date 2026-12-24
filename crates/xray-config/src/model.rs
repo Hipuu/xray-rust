@@ -258,6 +258,9 @@ pub enum DnsServerTransport {
     TcpLocal,
     /// DNS over TLS dispatched through Xray routing.
     TlsRouted,
+    /// DNS over TLS dialed directly through the local network stack, the
+    /// fork's `tls+local://` (`31481448`).
+    TlsLocal,
     /// DNS over HTTPS dispatched through Xray routing.
     HttpsRouted,
     /// DNS over HTTPS dialed directly through the local network stack.
@@ -505,6 +508,12 @@ pub struct RouteContext<'a> {
     /// UID string on Android, or an executable name elsewhere. `None` when the
     /// core has no process lookup for this flow.
     pub process: Option<&'a str>,
+    /// The owning process's absolute executable path, when the lookup found
+    /// one. `None` for a UID reported by a bridge (flow metadata).
+    pub process_path: Option<&'a str>,
+    /// Whether the owning process is this engine itself (`self/`). Always
+    /// false for a UID reported by a bridge, as in the fork.
+    pub process_is_self: bool,
 }
 
 impl<'a> RouteContext<'a> {
@@ -518,6 +527,8 @@ impl<'a> RouteContext<'a> {
             protocol: None,
             attributes: None,
             process: None,
+            process_path: None,
+            process_is_self: false,
         }
     }
 }
@@ -602,6 +613,16 @@ impl RoutingAttributes {
 /// Go's `strings.ToLower`, which maps each character on its own: unlike
 /// Rust's `str::to_lowercase`, it lowercases `İ` to a plain `i` and `Σ`
 /// always to `σ`.
+/// Go's `filepath.ToSlash`: on Windows every `\` becomes `/`, elsewhere the
+/// string is unchanged.
+fn path_to_slashed(path: &str) -> String {
+    if cfg!(windows) {
+        path.replace('\\', "/")
+    } else {
+        path.to_string()
+    }
+}
+
 pub fn go_lowercase(text: &str) -> std::borrow::Cow<'_, str> {
     if text.is_ascii() {
         return if text.bytes().any(|byte| byte.is_ascii_uppercase()) {
@@ -771,7 +792,11 @@ impl RoutingRule {
             && self.matches_protocol(route.protocol)
             && self.matches_port(target_port)
             && self.origin.matches_ports_and_user(route)
-            && self.matches_process(route.process)
+            && self.matches_process_identity(
+                route.process,
+                route.process_path,
+                route.process_is_self,
+            )
             && self.matches_attributes(route.attributes)
             && self.matches_ip(target_ip)
             && self.origin.matches_ips(route)
@@ -841,17 +866,71 @@ impl RoutingRule {
     /// no process lookup never matches a nonempty list, as in the fork when
     /// its lookup fails.
     pub fn matches_process(&self, process: Option<&str>) -> bool {
+        self.matches_process_identity(process, None, false)
+    }
+
+    /// The fork's `ProcessNameMatcher.Apply`: rule tokens are classified as in
+    /// `NewProcessNameMatcher` (`self/`, `xray/` resolved to the engine's own
+    /// executable, folders ending in `/`, absolute paths containing `/`, and
+    /// plain names with a trailing `.exe` trimmed), then compared with the
+    /// looked-up name, absolute path and self flag. An empty process list
+    /// admits every flow; otherwise a flow without a found process matches
+    /// nothing. A bridge-reported owner UID sets only `process` (the decimal
+    /// UID string), so only plain names can match it, as in the fork.
+    pub fn matches_process_identity(
+        &self,
+        process: Option<&str>,
+        process_path: Option<&str>,
+        process_is_self: bool,
+    ) -> bool {
         if self.origin.process.is_empty() {
             return true;
         }
-        process
-            .filter(|process| !process.is_empty())
-            .is_some_and(|process| {
-                self.origin
-                    .process
-                    .iter()
-                    .any(|candidate| candidate == process)
-            })
+        let Some(process) = process.filter(|process| !process.is_empty()) else {
+            return false;
+        };
+        for candidate in &self.origin.process {
+            if candidate == "self/" {
+                if process_is_self {
+                    return true;
+                }
+                continue;
+            }
+            let resolved_exe;
+            let candidate = if candidate == "xray/" {
+                match std::env::current_exe() {
+                    Ok(path) => {
+                        resolved_exe = path_to_slashed(&path.to_string_lossy());
+                        resolved_exe.as_str()
+                    }
+                    Err(_) => continue,
+                }
+            } else {
+                candidate.as_str()
+            };
+            let normalized;
+            let candidate = if cfg!(windows) && candidate.contains('\\') {
+                normalized = candidate.replace('\\', "/");
+                normalized.as_str()
+            } else {
+                candidate
+            };
+            if candidate.ends_with('/') {
+                if process_path.is_some_and(|path| path.starts_with(candidate)) {
+                    return true;
+                }
+            } else if candidate.contains('/') {
+                if process_path == Some(candidate) {
+                    return true;
+                }
+            } else {
+                let name = candidate.strip_suffix(".exe").unwrap_or(candidate);
+                if name == process {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     pub fn matches_port(&self, target_port: Option<u16>) -> bool {
