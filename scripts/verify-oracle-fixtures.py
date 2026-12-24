@@ -63,15 +63,30 @@ FIXTURE_DIRECTORIES = (
 MASQUERADE_MODULE = "tools/reality-oracle/masquerade"
 GRPC_MODULE = "tools/reality-oracle/grpc"
 
-# The source baseline shared by the two Go modules that import Xray-core and by
-# an optional local reference checkout. Go pseudo-versions only carry twelve
+# The pinned upstream checkout shared by the interoperability scripts (they
+# check out XTLS/Xray-core at this commit). Go pseudo-versions only carry twelve
 # hexadecimal characters, so keep the release tag and full object ID here and
 # verify the checkout against the latter whenever one is available.
 XRAY_CORE_TAG = "v26.11.9"
 XRAY_CORE_COMMIT = "676eaf66f8f05d4d558ee7a74b4736623d3feeb9"
+# The gRPC oracle module still imports Xray-core v26.11.9 straight from
+# upstream: its wire encoding did not change in v26.12.22, so it resolves
+# without a replace to this pinned upstream source.
 XRAY_CORE_MODULE_VERSION = "v1.260327.1-0.20261109052709-676eaf66f8f0"
 XRAY_CORE_MODULE_SUM = "h1:p2uoadP+ulClbJ9dn+QioF2SfBqRly6VoKJosHqwcRo="
 XRAY_CORE_GO_MOD_SUM = "h1:qOpfp0I7DlfhmEHyiv0OV+6jbalzb41EFGegv0UfzBE="
+
+# The masquerade oracle module imports Xray-core through a `replace` directive
+# pointing at the Magic V2Ray v8.0.1 engine reference (Xray-core v26.12.22 plus
+# the fork's commits), because the fork keeps the upstream module path and
+# therefore cannot be fetched under its own repository path.
+ORACLE_XRAY_CORE_PATH = "github.com/xtls/xray-core"
+ORACLE_XRAY_CORE_REPO = "github.com/vincentng295/Xray-core"
+ORACLE_XRAY_CORE_TAG = "v8.0.1 engine (v26.12.22+huskydg)"
+ORACLE_XRAY_CORE_COMMIT = "4eda90ce68488fe9f17dbabbd9328a923d6c6c17"
+ORACLE_XRAY_CORE_MODULE_VERSION = "v1.260327.1-0.20261222172919-4eda90ce6848"
+ORACLE_XRAY_CORE_MODULE_SUM = "h1:KeRCoJMPC4BVzNxZsJxb+qWYFdoazq4GMiQIGPzNcaY="
+ORACLE_XRAY_CORE_GO_MOD_SUM = "h1:dBSBOKvWmlqnvZKc9s+I+fbNO9STPtxfbmQf6+HF1cc="
 XRAY_CORE_MODULES = (MASQUERADE_MODULE, GRPC_MODULE)
 XRAY_CORE_ALLOWED_UNTRACKED = frozenset(("xray", "xray.exe", "target/"))
 
@@ -176,13 +191,17 @@ def verify_xray_core_checkout(checkout: Path) -> None:
 
 
 def verify_xray_core_source_pin() -> None:
-    """Require every oracle source to resolve to Xray-core v26.11.9.
+    """Require every oracle source to resolve to the pinned engine reference.
 
-    CI needs no Xray-core checkout because the Go modules consume the immutable
+    The masquerade oracle module replaces github.com/xtls/xray-core with the
+    Magic V2Ray v8.0.1 engine reference (vincentng295/Xray-core @ 4eda90ce:
+    Xray-core v26.12.22 plus the fork commits), the engine the Rust port
+    tracks; the gRPC oracle keeps the pinned upstream v26.11.9 source. CI needs
+    no Xray-core checkout because the Go modules consume the immutable
     pseudo-version. A developer checkout remains optional for the same reason,
     but if `XRAY_CORE_CHECKOUT` names one, or the conventional `Xray-core`
     directory exists, silently accepting a different HEAD would make local
-    oracle and interoperability evidence describe different reference sources.
+    interoperability evidence describe a different reference source.
     """
     for module in XRAY_CORE_MODULES:
         resolved = subprocess.run(
@@ -211,29 +230,51 @@ def verify_xray_core_source_pin() -> None:
                 f"cannot parse `go list` output for {module}: {error}"
             ) from error
 
-        if metadata.get("Replace") is not None:
-            raise SystemExit(
-                f"{module} replaces github.com/xtls/xray-core; oracle fixtures "
-                "must come from the pinned upstream source"
+        replace = metadata.get("Replace")
+        if module == MASQUERADE_MODULE:
+            if replace is None or replace.get("Path") != ORACLE_XRAY_CORE_REPO:
+                raise SystemExit(
+                    f"{module} must replace github.com/xtls/xray-core with "
+                    f"{ORACLE_XRAY_CORE_REPO}; oracle fixtures must come from "
+                    "the pinned Magic V2Ray engine reference"
+                )
+            actual = (
+                replace.get("Version"),
+                replace.get("Sum"),
+                replace.get("GoModSum"),
             )
-
-        actual = (
-            metadata.get("Version"),
-            metadata.get("Sum"),
-            metadata.get("GoModSum"),
-        )
-        expected = (
-            XRAY_CORE_MODULE_VERSION,
-            XRAY_CORE_MODULE_SUM,
-            XRAY_CORE_GO_MOD_SUM,
-        )
+            expected = (
+                ORACLE_XRAY_CORE_MODULE_VERSION,
+                ORACLE_XRAY_CORE_MODULE_SUM,
+                ORACLE_XRAY_CORE_GO_MOD_SUM,
+            )
+            expected_description = (
+                f"{ORACLE_XRAY_CORE_TAG} ({ORACLE_XRAY_CORE_COMMIT})"
+            )
+        else:
+            if replace is not None:
+                raise SystemExit(
+                    f"{module} replaces github.com/xtls/xray-core; oracle "
+                    "fixtures must come from the pinned upstream source"
+                )
+            actual = (
+                metadata.get("Version"),
+                metadata.get("Sum"),
+                metadata.get("GoModSum"),
+            )
+            expected = (
+                XRAY_CORE_MODULE_VERSION,
+                XRAY_CORE_MODULE_SUM,
+                XRAY_CORE_GO_MOD_SUM,
+            )
+            expected_description = f"{XRAY_CORE_TAG} ({XRAY_CORE_COMMIT})"
         if actual != expected:
             raise SystemExit(
                 f"{module} resolves the wrong Xray-core source: "
                 f"version={actual[0]!r}, sum={actual[1]!r}, "
-                f"go.mod sum={actual[2]!r}; expected {XRAY_CORE_TAG} "
-                f"({XRAY_CORE_COMMIT}), module {expected[0]!r}, "
-                f"sum={expected[1]!r}, go.mod sum={expected[2]!r}"
+                f"go.mod sum={actual[2]!r}; expected {expected_description}, "
+                f"module {expected[0]!r}, sum={expected[1]!r}, "
+                f"go.mod sum={expected[2]!r}"
             )
 
     configured_checkout = os.environ.get("XRAY_CORE_CHECKOUT")
@@ -256,7 +297,9 @@ def verify_xray_core_source_pin() -> None:
 
     checkout_note = f"; checkout {checkout}" if checkout is not None else ""
     print(
-        f"Xray-core source: {XRAY_CORE_TAG} ({XRAY_CORE_COMMIT}){checkout_note}",
+        f"Oracle Xray-core source: {ORACLE_XRAY_CORE_TAG} "
+        f"({ORACLE_XRAY_CORE_COMMIT}); interop checkout pin: {XRAY_CORE_TAG} "
+        f"({XRAY_CORE_COMMIT}){checkout_note}",
         flush=True,
     )
 
