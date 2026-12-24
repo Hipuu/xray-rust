@@ -135,7 +135,7 @@ impl FakeIpMapper {
             return None;
         };
 
-        Some(Self {
+        let mut mapper = Self {
             query_strategy,
             route_probe: None,
             ttl: config.ttl,
@@ -150,7 +150,54 @@ impl FakeIpMapper {
             lease_index: BTreeSet::new(),
             by_domain: HashMap::new(),
             by_ipv4: HashMap::new(),
-        })
+        };
+        // The fork restores the mappings a previous engine process wrote to
+        // the inherited `MV_FAKEDNS_MAPS_FD` map file (fakedns/persist.go).
+        let persisted = super::fake_dns_persist::persisted_entries(
+            network_base,
+            ipv4_prefix,
+            usize::try_from(config.pool_size).unwrap_or(usize::MAX),
+        );
+        mapper.adopt_persisted(persisted, Instant::now());
+        Some(mapper)
+    }
+
+    /// Adopts mappings restored from the map file. Unlike the in-process
+    /// carry-over, a restored mapping does not extend a lease: Go's LRU has no
+    /// lease, so an old mapping stays valid for lookups and is reused first
+    /// when capacity needs a slot.
+    fn adopt_persisted(&mut self, entries: Vec<(String, String)>, now: Instant) -> usize {
+        let mut restored = 0;
+        for (domain, ip) in entries {
+            let Some(domain) = normalize_dns_domain(&domain) else {
+                continue;
+            };
+            let Ok(ip) = ip.parse::<Ipv4Addr>() else {
+                continue;
+            };
+            if self.by_domain.len() >= self.max_mappings {
+                break;
+            }
+            if !self.is_allocatable(ip)
+                || self.by_ipv4.contains_key(&ip)
+                || self.by_domain.contains_key(domain.as_str())
+            {
+                continue;
+            }
+            if self
+                .insert_mapping(self.entries.len(), Arc::from(domain), ip, now)
+                .is_some()
+            {
+                restored += 1;
+            }
+        }
+        restored
+    }
+
+    /// The pool prefix (`ipv4Pool` CIDR length), derived from the address
+    /// count `1 << (32 - prefix)`.
+    fn prefix(&self) -> u8 {
+        32u8.saturating_sub(self.address_count.trailing_zeros() as u8)
     }
 
     pub(crate) fn ttl(&self) -> u32 {
@@ -211,13 +258,24 @@ impl FakeIpMapper {
 
         if self.by_domain.len() >= self.max_mappings {
             let (slot, ip) = self.remove_earliest_expired(now)?;
-            self.insert_mapping(slot, Arc::from(domain), ip, reusable_after)?;
+            let domain: Arc<str> = Arc::from(domain);
+            // The fork logs every new mapping to the inherited map file
+            // (fakedns/persist.go `mapStore.append`).
+            super::fake_dns_persist::append_mapping(
+                self.network_base,
+                self.prefix(),
+                &domain,
+                ip,
+            );
+            self.insert_mapping(slot, domain, ip, reusable_after)?;
             return Some(ip);
         }
 
         let slot = self.entries.len();
         let ip = self.next_available_ipv4()?;
-        self.insert_mapping(slot, Arc::from(domain), ip, reusable_after)?;
+        let domain: Arc<str> = Arc::from(domain);
+        super::fake_dns_persist::append_mapping(self.network_base, self.prefix(), &domain, ip);
+        self.insert_mapping(slot, domain, ip, reusable_after)?;
         Some(ip)
     }
 

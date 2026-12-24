@@ -30,6 +30,7 @@ mod dns;
 mod dns_outbound;
 mod dns_outbound_runtime;
 mod fake_dns;
+mod fake_dns_persist;
 mod health;
 mod http;
 mod http_forward;
