@@ -225,10 +225,10 @@ fn app_uid_lookup(
     dst_port: u16,
 ) -> Option<i32> {
     use std::io::{Read, Write};
-    #[cfg(target_os = "linux")]
-    use std::os::linux::net::SocketAddrExt;
     #[cfg(target_os = "android")]
     use std::os::android::net::SocketAddrExt;
+    #[cfg(target_os = "linux")]
+    use std::os::linux::net::SocketAddrExt;
     use std::os::unix::net::{SocketAddr, UnixStream};
     use std::time::Duration;
 

@@ -151,7 +151,7 @@ struct SocksUdpFlowContext {
 #[derive(Clone)]
 enum UdpReply {
     Socks(Arc<UdpSocket>),
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     Transparent(Arc<UdpSocket>),
     /// A session the portal of a VLESS reverse proxy opened, whose client
     /// is the portal's when the portal named it.
@@ -179,7 +179,7 @@ impl SocksUdpFlowContext {
                     encode_socks5_udp_datagram(source, payload).map_err(std::io::Error::other)?;
                 socket.send_to(&packet, self.client_addr).await.map(|_| ())
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             UdpReply::Transparent(socket) => {
                 socket.send_to(payload, self.client_addr).await.map(|_| ())
             }
